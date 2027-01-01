@@ -113,7 +113,6 @@ fn new_split(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, (S
     let arena1 = hip::on(i1, || hip::try_malloc(arena_len1)).map_err(|e| format!("--gpu both: card 1's expert arena of {:.1} GiB: {e}", arena_len1 as f64 / (1u64 << 30) as f64))?;
     let n_slots0 = sizes.fit(arena_len0 - kv_full - buffers);
     let n_slots1 = sizes.fit(arena_len1 - kv_full - buffers);
-    { let g = 1f64 / (1u64 << 30) as f64; eprintln!("[split dbg] arena0={:.3}G arena1={:.3}G kv_full={:.4}G buffers={:.4}G c={c} slot={} stage_slots={} experts0={} all={} n_slots0={n_slots0} n_slots1={n_slots1} least={:.3}G", (arena_len0 as f64) * g, (arena_len1 as f64) * g, (kv_full as f64) * g, (buffers as f64) * g, m.slot(), PARTS * STAGE, cut * EXPERTS, m.all(), (least as f64) * g); }
 
     // every expert into its own card's VRAM
     let classes: Vec<u8> = (0..m.all()).map(|e| m.class(e)).collect();
@@ -2476,7 +2475,7 @@ impl Engine {
     fn cross(&self, n: usize) {
         let Some(h) = self.half.as_ref() else { return };
         let (src, dst, bytes) = (self.sc.st, h.sc.st, n * WIDE * 4);
-        if hip::peer() && std::env::var_os("PYROCLAST_NO_P2P").is_none() {
+        if hip::peer() {
             let c1 = hip::gpu2().expect("--gpu both: a second card");
             self.main.copy_peer(c1.index, dst, hip::gpu().index, src, bytes);
             self.main.record(self.x_ev);

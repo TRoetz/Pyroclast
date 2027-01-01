@@ -1634,7 +1634,7 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
                 }
                 hold = false;
             }
-            if !on_gpu { self.set_token(input); on_gpu = true; }
+            if !on_gpu { self.set_token(input); on_gpu = true; if self.half.is_some() { self.main.sync(); } }
             if self.step_by_step() { last = Instant::now(); }
             while ahead < 1 + if repeats.is_some() || self.step_by_step() { 0 } else { AHEAD as usize } && got + ahead < max && !(hold && ahead > 0) {
                 let pos = self.tokens.len() + ahead;
@@ -1649,6 +1649,10 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
                 sent += 1;
                 ahead += 1;
             }
+            // `--gpu both`: the token is written on the second card (the draw above, or set_token) and read by d_embed on the
+            // first. The draw only sets o.seq in host memory, which does not commit the second card's write for the first
+            // card's peer read; without this the d_embed of the next pass can overtake it.
+            if self.half.is_some() { self.main.sync(); }
             let step = self.step - ahead as u64;
             let drawn = self.drawn(step, 0);
             fault = self.wrong(step, 0);
