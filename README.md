@@ -83,8 +83,10 @@ ready on each. The card behind the switch reads slower because the path to its s
 a Gen 5 card — not the card itself; in a CPU-direct slot the two read alike.
 
 <details>
-<summary><b>The two commands</b></summary>
+<summary><b>One script, or the two commands</b></summary>
 <br>
+
+`./start.sh` starts both engines and waits until each is ready; `stop`, `status` and `restart` come with it. What it runs:
 
 ```bash
 ./target/release/pyroclast serve --model "$M" --ple "$PLE" --gpu 0 --port 8083 --ram 24 --park 2 --ctx 380928 --learn off
@@ -92,7 +94,7 @@ a Gen 5 card — not the card itself; in a CPU-direct slot the two read alike.
 ```
 
 Start the first and wait for its `ready` line, then start the second. `$M` is the model folder, `$PLE` the second file where the model keeps
-its word table.
+its word table. The script takes the model, the cards, the ports, the RAM and the context from the environment when they are not the defaults.
 </details>
 
 ## Will it run on my PC?
