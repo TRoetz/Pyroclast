@@ -2,8 +2,10 @@
 # Two Pyroclast engines side by side, one per graphics card: ./start.sh [start|stop|status|restart].
 # Each engine is budgeted by hand (--ram, --park) so the two fit in the RAM; the word table then stays on
 # the SSD, which is what two engines in the RAM leave. The engines go on after this script ends; stop them
-# with ./start.sh stop. Defaults are for this PC; the environment changes them:
-#   MODEL PLE BIN GPU_A GPU_B PORT_A PORT_B RAM PARK CTX
+# with ./start.sh stop. By default both answer on this PC and on the network (--lan on): anyone in the
+# network can then use the models, without a password unless KEY is set. LAN=off keeps them on this PC.
+# Defaults are for this PC; the environment changes them:
+#   MODEL PLE BIN GPU_A GPU_B PORT_A PORT_B RAM PARK CTX LAN KEY
 # Logs and pid files live in logs/. This does not use tools/start.py: that one ends every other engine when
 # it starts one, which is what two side by side are for.
 set -u
@@ -15,6 +17,7 @@ BIN="${BIN:-./target/release/pyroclast}"
 GPU_A="${GPU_A:-0}" GPU_B="${GPU_B:-1}"
 PORT_A="${PORT_A:-8083}" PORT_B="${PORT_B:-8084}"
 RAM="${RAM:-24}" PARK="${PARK:-2}" CTX="${CTX:-380928}"
+LAN="${LAN:-on}" KEY="${KEY:-}"
 
 mkdir -p logs
 PID_A=logs/engine-a.pid PID_B=logs/engine-b.pid
@@ -38,6 +41,8 @@ wait_ready() { # pid log name
 start_one() { # gpu port log pidfile name
   local gpu=$1 port=$2 log=$3 pidf=$4 name=$5
   local args=(serve --model "$MODEL" --gpu "$gpu" --port "$port" --ram "$RAM" --park "$PARK" --ctx "$CTX" --learn off)
+  [ "$LAN" = on ] && args+=(--lan on)
+  [ -n "$KEY" ] && args+=(--api-key "$KEY")
   [ -f "$PLE" ] && args+=(--ple "$PLE")
   : > "$log"
   nohup "$BIN" "${args[@]}" > "$log" 2>&1 &
@@ -68,6 +73,7 @@ start)
   start_one "$GPU_B" "$PORT_B" "$LOG_B" "$PID_B" B || { stop_one "$PID_A" A; exit 1; }
   echo
   echo "both are up:  A http://127.0.0.1:$PORT_A/v1 (card $GPU_A)   B http://127.0.0.1:$PORT_B/v1 (card $GPU_B)"
+  [ "$LAN" = on ] && echo "other devices reach them on this PC's own addresses, ports $PORT_A and $PORT_B$([ -n "$KEY" ] && echo ", with the key")"
   echo "stop them with ./start.sh stop"
   ;;
 stop)

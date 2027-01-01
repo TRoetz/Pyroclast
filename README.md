@@ -95,6 +95,8 @@ a Gen 5 card — not the card itself; in a CPU-direct slot the two read alike.
 
 Start the first and wait for its `ready` line, then start the second. `$M` is the model folder, `$PLE` the second file where the model keeps
 its word table. The script takes the model, the cards, the ports, the RAM and the context from the environment when they are not the defaults.
+By default it also opens both engines to the network (`--lan on`): anyone in the network can then use the models, without a password unless
+`KEY` is set; `LAN=off` keeps them on this PC.
 </details>
 
 ## Will it run on my PC?
