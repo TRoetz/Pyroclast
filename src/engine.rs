@@ -784,6 +784,9 @@ impl Engine {
         std::mem::swap(&mut self.ev, &mut h.ev);
         std::mem::swap(&mut self.sizes, &mut h.sizes);
         self.second = !self.second;
+        // The kernels and modules of each card were loaded in that card's own context: bind the card that is
+        // present now, or launching one of its functions fails with an invalid resource handle.
+        if self.second { if let Some(g2) = hip::gpu2() { hip::bind_to(g2.index); } } else { hip::bind_thread(); }
     }
 
     /// `--gpu both`: the bytes a checkpoint holds - both cards' state rings in the split, the one on a single card.
@@ -797,7 +800,7 @@ impl Engine {
     /// The reverse of `save_state`: `buf` goes back into both cards' rings.
     fn load_state(&self, buf: *mut u8) {
         self.main.copy_h2d(self.state[self.ring], buf, STATE);
-        if let Some(h) = &self.half { self.main.copy_h2d(h.state[self.ring], unsafe { buf.add(STATE) }, STATE); h.main.sync(); }
+        if let Some(h) = &self.half { h.main.copy_h2d(h.state[self.ring], unsafe { buf.add(STATE) }, STATE); h.main.sync(); }
         self.main.sync();
     }
     /// Both cards' state rings, zeroed.
@@ -842,6 +845,7 @@ impl Engine {
     }
     /// Cards with fewer or faster PCIe lanes than the usual x16 of generation 4 get their own measured time.
     fn time_pcie(&self) -> f64 {
+        if self.half.is_some() { return PCIE * self.m.slot() as f64; } // --gpu both: every expert lies in one card's VRAM and never crosses PCIe, so there is nothing to time; measuring would also read card 0's store past its own experts
         let any: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| self.m.store.has(e)).take(PARTS * STAGE).collect();
         let run = || { let t = Instant::now(); for (i, &e) in any.iter().enumerate() { self.bring(e, self.slot(i)); } self.copy.sync(); t.elapsed().as_secs_f64() * 1e6 / any.len() as f64 };
         let us = (0..4).map(|_| run()).fold(f64::MAX, f64::min); // the staging slots: nothing is kept there
@@ -1516,7 +1520,7 @@ impl Engine {
         let mut repeats = if w.begun { w.repeats.take() } else { Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect()) };
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
         if repeats.is_some() { self.other_trust(w); }
-        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.max(self.opt.guess.min(DRAFTS)).min(self.widest() - 1) }; // small cards: passes of four
+        let most = if self.opt.guess == 0 || self.half.is_some() { 0 } else { self.opt.copy.max(self.opt.guess.min(DRAFTS)).min(self.widest() - 1) }; // small cards: passes of four; --gpu both never guesses (no draft head, and a guessed pass is not safe across two cards)
         if most > 0 && !w.begun { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
         self.service(true);
         let m_draft = self.m.draft.is_some() && most > 0;
@@ -3121,7 +3125,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             }
         }
         for h in 0..ring { if main_copied >> h & 1 != 0 { self.part_done[h].record(&main); } } // only then may the next layer's experts overwrite them
-        self.ahead_done.record(&main);
+        if self.half.is_none() { self.ahead_done.record(&main); } // the split fetches no experts ahead, so nothing waits for this
         ssd.coldest.clear();
         self.from_ssd = ssd;
         let next = self.tokens_after(t);

@@ -518,10 +518,19 @@ impl Stream {
         self.record(e);
         #[cfg(any(target_os = "linux", feature = "as-linux"))]
         {
-            static MARKS: OnceLock<[Event; 32]> = OnceLock::new();
+            // A marker recorded on a stream must have been made in that stream's card's context, or hipEventRecord
+            // refuses it with an invalid resource handle. Each stream therefore gets its own set of markers, made the
+            // first time that stream is handed over, while its own card is the one present.
+            static MARKS: OnceLock<std::sync::Mutex<std::collections::HashMap<usize, [Event; 32]>>> = OnceLock::new();
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let _ = e;
-            self.record(MARKS.get_or_init(|| std::array::from_fn(|_| Event::new()))[NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32]);
+            let marks = MARKS.get_or_init(Default::default);
+            let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32;
+            let mark = {
+                let mut m = marks.lock().unwrap();
+                m.entry(self.0 as usize).or_insert_with(|| std::array::from_fn(|_| Event::new()))[i]
+            };
+            self.record(mark);
         }
     }
     pub fn wait_event(&self, e: Event) { ck(unsafe { (api().hipStreamWaitEvent)(self.0, e.0, 0) }, "hipStreamWaitEvent"); }

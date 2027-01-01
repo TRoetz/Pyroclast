@@ -11,7 +11,161 @@ use crate::picture::Places;
 
 /// `--gpu both`: where the second card's layers begin. `Model::load` sets the cut from `--gpu both`; one card has none.
 fn cut_of(m: &Model) -> Option<usize> { m.cut() }
-fn new_split(_m: Model, _opt: Options, _load: &dyn Fn(&mut Model, usize, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>, _cut: usize) -> Result<Engine, String> { Err("--gpu both: the split across two cards is not finished".into()) }
+/// `--gpu both`: gives every expert of one card a place of its own class in that card's arena. `e0..e1` are the global numbers of
+/// the card's experts; `direct[e - e0]` becomes their address in VRAM, and the host table and slots learn who lies where. Places that
+/// do not match the class would overflow, so a card that cannot hold all of its experts is refused here.
+fn assign_card(arena: Ptr, n_slots: usize, e0: usize, e1: usize, classes: &[u8], sizes: &Sizes, table: &mut [i32], slots: &mut [i32], direct: &mut [Ptr]) -> Result<(), String> {
+    for class in 0..sizes.classes() as u8 {
+        let mine: Vec<usize> = (e0..e1).filter(|&e| classes[e] == class).collect();
+        let at: Vec<usize> = (PARTS * STAGE..n_slots).filter(|&s| sizes.class(s) == class).collect();
+        if mine.len() > at.len() {
+            return Err(format!("--gpu both: card has no room for all {} of its experts of one size; the two cards together cannot hold the whole model with the context asked for", mine.len()));
+        }
+        for (&e, &s) in mine.iter().zip(at.iter()) {
+            direct[e - e0] = arena + sizes.at(s) as Ptr;
+            table[e] = s as i32;
+            slots[s] = e as i32;
+        }
+    }
+    Ok(())
+}
+/// `--gpu both`: the whole model across two cards, layer by layer. Card 0 holds layers `0..cut`, card 1 the rest and the draft head;
+/// every expert is loaded straight into its own card's VRAM, so none ever crosses PCIe and no expert is ever computed on the
+/// processor. Each card's arena holds its experts, the whole context's KV (there is no spill here) and the room to read a chunk with.
+/// One engine runs both: `graph` and `chunk` run card 0's layers, copy the streams across at the cut, then card 1's; `with_half`
+/// makes the second card the present one. Sampling happens on the card that holds the last layer.
+fn new_split(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>, cut: usize) -> Result<Engine, String> {
+    if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
+    if opt.slots > 1 { return Err("--gpu both: the split writes one answer at a time, so --slots must be 1".into()); }
+    if opt.kv_spill > 0 { return Err("--gpu both: the whole context must fit in the two cards, so --kv-spill is not used".into()); }
+    if opt.ssd == Some(true) { return Err("--gpu both: every expert lies in the two cards' VRAM, so --ssd is not used".into()); }
+    opt.ram = None;  // every expert goes straight to VRAM; the RAM-short path does not apply
+    opt.park = 0;
+    opt.guess = 0;   // no guessing across the split
+
+    let g2 = hip::gpu2().ok_or("--gpu both: the second card is gone")?;
+    let (i0, i1) = (hip::gpu().index, g2.index);
+    let code = m.code();
+    let (ctx, card_cap) = (opt.ctx.min(m.ctx), opt.card);
+    let kvb = kv_block(opt.kv)?;
+    let kvkvb = kv_kv_block(opt.kv);
+    let kv_layer = kv_kv_layer(opt.kv);
+    let kv_stage = kv_stage_layer(opt.kv);
+    let kv_idxb = KV_IDX_BLOCK;
+    let sizes = m.places().after(PARTS * STAGE);
+    let seats = m.places();
+    let kv_full = opt.ctx.div_ceil(KV_POS) * kvb; // the whole context's KV, with no spill
+    let reserve = (opt.reserve * (1u64 << 30) as f64) as usize;
+    let co = |n: usize| hip::host_alloc(n, true);
+    let mut c = opt.chunk;
+
+    // One card's engines: its kernels, streams, working memory, the state ring and the expert table.
+    let rig = |index: i32| -> Result<(Kernels, Batched, Stream, Stream, Stream, Scratch, [Ptr; RING], Ptr, usize, usize), String> {
+        let module = hip::on(index, || Module::load(code))?;
+        let (k, kt) = (Kernels::new(&module), Batched::new(&module));
+        let (main, copy, back, sc, state, table, states, used) = hip::on(index, || {
+            let (main, copy, back) = (Stream::new(), Stream::new(), Stream::new());
+            let mut v = Vram::new();
+            let sc = Scratch::fixed(&mut v).sized(&mut |n| v.get(n), VT, ctx);
+            main.zero(sc.hist, ABATCH * 2048 * 4);
+            main.zero(sc.token, 256);
+            if VOCAB < LOGITS { // rows past the vocabulary stay impossible
+                let none = vec![f32::NEG_INFINITY; LOGITS];
+                for t in 0..VT { main.copy_h2d(sc.vocab + (t * LOGITS * 4) as Ptr, none.as_ptr() as _, LOGITS * 4); main.sync(); }
+            }
+            let states = if hip::mem_info().1.min(card_cap) < ROOMY { FEW_STATES } else { RING };
+            let one = if ONE_STATE { v.get(STATE) } else { 0 };
+            let state: [Ptr; RING] = std::array::from_fn(|i| if ONE_STATE { one } else if i < states { v.get(STATE) } else { 0 });
+            for &s in &state[..states] { main.zero(s, STATE); }
+            let table = v.get(ALL * 4 + FORESEEN);
+            main.sync();
+            (main, copy, back, sc, state, table, states, v.total)
+        });
+        std::mem::forget(module); // the kernels' pointers stay valid
+        Ok((k, kt, main, copy, back, sc, state, table, states, used))
+    };
+    let (k0, kt0, main0, copy0, back0, sc0, state0, table0, states0, used0) = rig(i0)?;
+    let (k1, kt1, main1, copy1, back1, sc1, state1, table1, _states1, used1) = rig(i1)?;
+
+    // Each card's arena: what is left of the card after the reserve, its own weights and its working memory.
+    let (total0, total1) = (hip::gpu().total.min(card_cap), g2.total.min(card_cap));
+    let room0 = total0.saturating_sub(reserve + m.vram + used0);
+    let room1 = total1.saturating_sub(reserve + m.vram1 + used1);
+    let arena_len0 = room0 & !((2 << 20) - 1);
+    let arena_len1 = room1 & !((2 << 20) - 1);
+    // Every expert of a card must fit beside the whole context's KV and the chunk's buffers, which are carved out of the arena while a
+    // prompt is read (`prompt_room`). A smaller chunk leaves more room for the experts, so the chunk comes down until they fit; the
+    // single card does the same when its buffers would push its experts out (see `Engine::new`).
+    let (all0, all1) = (cut * EXPERTS, m.all() - cut * EXPERTS);
+    let stage_n = PARTS * STAGE;
+    let fits = |k: usize| { let b = sc0.size(k) + lent(&sizes, k); sizes.fit(arena_len0.saturating_sub(kv_full + b)) >= all0 + stage_n && sizes.fit(arena_len1.saturating_sub(kv_full + b)) >= all1 + stage_n };
+    while c > 256 && !fits(c) { c = (c / 2).next_multiple_of(128); }
+    if c != opt.chunk { eprintln!("  --gpu both: --chunk lowered from {} to {c}, so that every expert fits in the two cards' VRAM beside the context", opt.chunk); }
+    opt.chunk = c;
+    // the arena holds the experts, the whole context's KV and the buffers a chunk is read with
+    let buffers = sc0.size(c) + lent(&sizes, c);
+    let least = buffers + kv_full + sizes.at(stage_n) + all0.max(all1) * m.slot();
+    if arena_len0 < least || arena_len1 < least {
+        let g = (1u64 << 30) as f64;
+        return Err(format!("--gpu both: {:.2} GiB is left on the smaller card for experts and context, and at least {:.2} is needed: the model's weights, the whole context's KV and the buffers of a chunk of {c} tokens.\nLower --ctx, or free memory on the graphics cards.", (arena_len0.min(arena_len1) as f64) / g, (least as f64) / g));
+    }
+    let arena0 = hip::on(i0, || hip::try_malloc(arena_len0)).map_err(|e| format!("--gpu both: card 0's expert arena of {:.1} GiB: {e}", arena_len0 as f64 / (1u64 << 30) as f64))?;
+    let arena1 = hip::on(i1, || hip::try_malloc(arena_len1)).map_err(|e| format!("--gpu both: card 1's expert arena of {:.1} GiB: {e}", arena_len1 as f64 / (1u64 << 30) as f64))?;
+    let n_slots0 = sizes.fit(arena_len0 - kv_full - buffers);
+    let n_slots1 = sizes.fit(arena_len1 - kv_full - buffers);
+    { let g = 1f64 / (1u64 << 30) as f64; eprintln!("[split dbg] arena0={:.3}G arena1={:.3}G kv_full={:.4}G buffers={:.4}G c={c} slot={} stage_slots={} experts0={} all={} n_slots0={n_slots0} n_slots1={n_slots1} least={:.3}G", (arena_len0 as f64) * g, (arena_len1 as f64) * g, (kv_full as f64) * g, (buffers as f64) * g, m.slot(), PARTS * STAGE, cut * EXPERTS, m.all(), (least as f64) * g); }
+
+    // every expert into its own card's VRAM
+    let classes: Vec<u8> = (0..m.all()).map(|e| m.class(e)).collect();
+    let mut cache_table = vec![-1; ALL];
+    let mut cache_slots = vec![-1; n_slots0.max(n_slots1)];
+    let mut direct0 = vec![0 as Ptr; all0];
+    let mut direct1 = vec![0 as Ptr; all1];
+    assign_card(arena0, n_slots0, 0, all0, &classes, &sizes, &mut cache_table, &mut cache_slots, &mut direct0)?;
+    assign_card(arena1, n_slots1, all0, m.all(), &classes, &sizes, &mut cache_table, &mut cache_slots, &mut direct1)?;
+    let skip0 = vec![false; all0];
+    let skip1 = vec![false; all1];
+    load(&mut m, 0, (seats.clone(), all0), direct0, &skip0)?;
+    load(&mut m, 1, (seats, all1), direct1, &skip1)?;
+
+    let mut prior = opt.profile.as_deref().and_then(read_profile).or_else(Model::usual).unwrap_or(vec![0.0; MOE * EXPERTS]);
+    prior.resize(ALL, if m.all() > MOE * EXPERTS { 0.1 } else { -1.0 });
+    for i in 0..PARTS * STAGE { cache_slots[i] = -2; }
+    let mut cache = Cache { table: cache_table, slots: cache_slots, heat: vec![0.0; ALL], prior, counted: None, last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], idle: vec![], lone: PARTS * STAGE..PARTS * STAGE };
+    for i in 0..PARTS * STAGE { cache.stage[i / STAGE].push(i as u32); }
+    let svc = Arc::new(Service {
+        fetch: Arc::default(), lost: AtomicBool::new(false),
+        line: Mutex::new(Timeline { gap: [0.0; MOE], reply: [0.0; MOE], cold: [0; MOE], helped: 0, n: 0, launch: 0.0, launches: 0, worst: vec![] }),
+        target: AtomicU32::new(0), reset: Mutex::new(None), done: AtomicU32::new(0), guess: AtomicU64::new(0), memory: AtomicU32::new(opt.memory.to_bits()), on: AtomicBool::new(false),
+        cache: Mutex::new((cache, Stats::default())),
+    });
+
+    let kv_top = arena0 + arena_len0 as Ptr;
+    let ev0: Vec<Event> = (0..8).map(|_| Event::new()).collect();
+    let ev1: Vec<Event> = hip::on(i1, || (0..8).map(|_| Event::new()).collect()); // card 1's events must be made in card 1's context, or recording them on its streams fails
+    let mut e = Engine {
+        own: m.vram + used0 + arena_len0, habit: None, fault: None, sizes: sizes.clone(), lent: 0, k: k0, kt: kt0, sk: None, states: states0, small: sc0, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main: main0, copy: copy0, ferry: Ferry::new(), sc: sc0, arena: arena0, arena_len: arena_len0, kv_end: arena0 + arena_len0 as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: 0, win: 0, win_mask: 0, first: 0, spill_host: std::ptr::null_mut(), spill_dev: 0, spill_blocks: 0, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table: table0, n_slots: n_slots0, state: state0, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: vec![Chat::new(0, Own::default(), kv_top, 0)], cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], ending: false, clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
+        svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
+        step: 0, ev: ev0, part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: back0, lat_ready: Event::new(), lat_copied: Event::new(),
+        h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
+        h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
+        h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
+        cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], longest_chunk: c, opt, pcie: 0.0, ram: 0.0, sent: AtomicU64::new(0), came: AtomicU64::new(0), times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
+        half: Some(SplitHalf { k: k1, kt: kt1, main: main1, copy: copy1, back: back1, sc: sc1, small: sc1, arena: arena1, arena_len: arena_len1, lent: 0, table: table1, kv_end: arena1 + arena_len1 as Ptr, state: state1, n_slots: n_slots1, sizes: sizes.clone(), ev: ev1 }),
+        second: false, x_ev: Event::new(),
+    };
+    // every expert is already in VRAM, so filling does nothing but push the tables to both cards
+    e.fill();
+    e.opt.belt = e.opt.belt.or_else(|| Some(1));
+    e.lanes = (0..e.opt.belt.unwrap().max(1)).map(|_| (Event::new(), std::ptr::null_mut())).collect();
+    let sn = e.state_n(); // a split checkpoint holds both cards' state rings, so twice one card's state
+    e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(sn, false).unwrap_or_else(|_| Box::leak(vec![0u8; sn].into_boxed_slice()).as_mut_ptr())).collect();
+    e.main.sync();
+    e.pcie = e.time_pcie();
+    if FORESEEN > 0 { e.main.zero(e.table + (ALL * 4) as Ptr, FORESEEN); e.main.sync(); }
+    e.start_service();
+    Ok(e)
+}
 /// Which card expert `e` lives on, and whether its bytes in VRAM are still the file's (`--gpu both` only).
 fn card_of(m: &Model, e: usize) -> usize { m.seat_of(e).0 }
 fn sum_right(m: &Model, e: usize, bytes: &[u8]) -> bool { let (c, l) = m.seat_of(e); m.store_of(c).right(l, bytes) }
@@ -214,8 +368,9 @@ impl Engine {
     /// The token at position `i` of the sequence, or of `more` behind it.
     fn token_at(&self, more: &[u32], i: isize) -> u32 { if i < 0 { NOTHING } else { let (i, n) = (i as usize, self.tokens.len()); word(if i < n { self.tokens[i] } else { more[i - n] }) } }
     fn three(&self, more: &[u32], i: usize) -> [u32; 3] { std::array::from_fn(|k| self.token_at(more, i as isize - k as isize)) }
-    /// Whether every token must be known before its pass is queued.
-    fn step_by_step(&self) -> bool { self.near.on }
+    /// Whether every token must be known before its pass is queued. The split (`--gpu both`) always does: card 0 must
+    /// not run ahead of card 1, or the next pass's cross overwrites the second card's scratch before it has been read.
+    fn step_by_step(&self) -> bool { self.near.on || self.half.is_some() }
     /// These tokens probably follow: their rows are fetched already.
     fn soon(&mut self, more: &[u32]) {
         if !self.near.on || more.is_empty() { return; }
@@ -2098,7 +2253,7 @@ impl Engine {
     }
     fn attn_args(&self, a: &Attn, pos: usize, n: usize, chunk: usize) -> AttnA {
         let sc = &self.sc;
-        AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iq: sc.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: self.m.rot, y: sc.o, score: sc.score, blocks: sc.blocks, list: 0, dots: sc.dots, part: sc.apart,
+        AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iq: sc.iq, nq: a.nq, nk: a.nk, niq: a.niq, nik: a.nik, rot: if self.second { self.m.rot1 } else { self.m.rot }, y: sc.o, score: sc.score, blocks: sc.blocks, list: 0, dots: sc.dots, part: sc.apart,
             layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: chunk as i32, stride: ((pos + n) / 4).max(1) as i32, eps: self.m.eps, place: self.placed.0, placed: self.placed.1, shift: self.placed.2 }
     }
     /// Keys, softmax, values for the tokens of `t`, whose queries are ready; `score` computes the scores of the blocks, `per` in a group.
@@ -2216,8 +2371,11 @@ impl Engine {
         s.launch(k.c_val, (groups(keys, 32), tn), 32, &c);
         s.launch(k.c_attn_sum, (NA, tn), 256, &c);
     }
-    /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
-    fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
+    /// The blocks `b0..b1` for `n` tokens on the card that is present; their final hidden states land in sc.xa.
+    /// With `rows` they belong to several chats, and `pos` means nothing. `embed` does the word table and the first
+    /// normalization (the first segment only), `head` the head_mix at the end (the last segment only). `--gpu both`
+    /// calls this twice, once per card; on one card it is the whole graph. Returns the GDN index to carry on.
+    fn graph_span(&self, b0: usize, b1: usize, mut gi: usize, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>, embed: bool, head: bool) -> usize {
         let m = self.m.clone();
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (step, eps, i, tn) = (self.step, m.eps, n - 1, n as u32);
@@ -2225,10 +2383,12 @@ impl Engine {
         // (first row, rows, position, list of tokens) of each chat
         let own: Vec<(usize, usize, usize, Ptr)> = rows.map_or(vec![(0, n, pos, sc.past)], |r| Self::each(r).map(|(o, n, pos)| (o, n, pos, r.past[o])).collect());
         let chats = rows.map(|r| ChatsA { first: std::array::from_fn(|i| r.first.get(i).copied().unwrap_or(n) as i32), chats: r.chats() as i32, from: std::array::from_fn(|i| r.from.get(i).copied().unwrap_or(0)), to: r.to });
-        for &(o, n, pos, past) in &own { s.launch(k.d_embed, (n as u32, 1), (H / 32) as u32, &Embed { table: m.embed_dev, ids: ids + (o * 4) as Ptr, st: sc.st + (o * WIDE * 4) as Ptr, past: past + (pos * 4) as Ptr }); }
-        self.enter(k.d_enter, 0, n, Some(&m.blocks[0].amix), EnterA::default());
-        let mut gi = 0;
-        for (b, blk) in m.blocks.iter().enumerate() {
+        if embed {
+            for &(o, n, pos, past) in &own { s.launch(k.d_embed, (n as u32, 1), (H / 32) as u32, &Embed { table: m.embed_dev, ids: ids + (o * 4) as Ptr, st: sc.st + (o * WIDE * 4) as Ptr, past: past + (pos * 4) as Ptr }); }
+        }
+        self.enter(k.d_enter, 0, n, Some(&m.blocks[b0].amix), EnterA::default());
+        for b in b0..b1 {
+            let blk = &m.blocks[b];
             self.hand_over(b);
             self.mix(&blk.amix, sc.xa, n);
             match &blk.mixer {
@@ -2265,13 +2425,13 @@ impl Engine {
             let f = self.ffn_args(q);
             if let Some(h) = self.share {
                 s.launch(k.d_route_share, (tn, 1), 32, &RouteShareA { r, cpu: h.cpu, gpu: h.gpu, begin: h.begin });
-                self.foresee(b, n, seq);
+                if b + 1 != b1 || head { self.foresee(b, n, seq); }
                 let f = FfnBothA { f, ram: h.ram };
                 s.launch(k.d_ffn1_both, (tn * N_X1, 1), GH, &f);
                 s.launch(kt.d_ffn2_both[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             } else {
                 s.launch(k.d_route, (tn, 1), 32, &r);
-                self.foresee(b, n, seq);
+                if b + 1 != b1 || head { self.foresee(b, n, seq); }
                 s.launch(k.d_ffn1, (tn * N_X1, 1), GH, &f);
                 s.launch(kt.d_ffn2[i], (N_S2 + tn * N_X2, 1), G_X, &f);
             }
@@ -2291,9 +2451,44 @@ impl Engine {
                     s.launch(k.d_ple, (4, 1), GH, &PleStep { p: PleA { st: x.st + (o * WIDE * 4) as Ptr, kv: x.kv + (o * (WIDE + H) * 4) as Ptr, ..x }, st, off: PAST as u64, ring: 0 });
                 }
                 self.enter(k.d_enter, 0, n, Some(next), EnterA::default());
+            } else if b + 1 == b1 && !head {
+                // the seam: the last block of the first card adds its experts back but does not normalize for the next
+                // block -- that belongs to the next card, which opens its own span with the normalization
+                self.enter(k.d_enter_moe, 0, n, None, e);
             } else { self.enter(k.d_enter_moe, 0, n, Some(next), e); }
         }
-        self.mix(&m.head_mix, sc.xa, n);
+        if head { self.mix(&m.head_mix, sc.xa, n); }
+        gi
+    }
+    /// `--gpu both`: the 40 blocks over two cards. The first does 0..cut, the stream crosses to the second, which does
+    /// cut..40 and the head. On one card the whole graph runs on that one.
+    fn graph(&mut self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
+        if self.half.is_none() { self.graph_span(0, self.m.blocks.len(), 0, ids, pos, n, rows, true, true); return; }
+        let (cut, blocks) = (self.m.cut().unwrap_or(self.m.blocks.len() / 2), self.m.blocks.len());
+        if self.second { self.with_half(); } // the graph wants the first card to be the present one
+        let gi = self.graph_span(0, cut, 0, ids, pos, n, rows, true, false);
+        self.cross(n);
+        self.with_half();
+        self.graph_span(cut, blocks, gi, ids, pos, n, rows, false, true);
+    }
+    /// `--gpu both`: the stream of `n` tokens goes from the first card to the second, peer to peer when the cards can
+    /// reach each other's memory and through a host buffer otherwise. The second card's stream waits for the copy.
+    fn cross(&self, n: usize) {
+        let Some(h) = self.half.as_ref() else { return };
+        let (src, dst, bytes) = (self.sc.st, h.sc.st, n * WIDE * 4);
+        if hip::peer() && std::env::var_os("PYROCLAST_NO_P2P").is_none() {
+            let c1 = hip::gpu2().expect("--gpu both: a second card");
+            self.main.copy_peer(c1.index, dst, hip::gpu().index, src, bytes);
+            self.main.record(self.x_ev);
+            h.main.wait_event(self.x_ev);
+        } else {
+            let host = hip::host_alloc(bytes, false);
+            self.main.copy_d2h(host, src, bytes);
+            self.main.sync();
+            h.main.copy_h2d(dst, host, bytes);
+            h.main.sync();
+            hip::host_free(host);
+        }
     }
     /// Of layer `b`: the usual difference and the guessed values.
     fn foreseen(&self, b: usize) -> (Ptr, Ptr) {
@@ -2625,8 +2820,11 @@ impl Engine {
     }
 
     fn chunk(&mut self, ids: &[u32]) {
+        if self.second { self.with_half(); } // the split: the word table and the first blocks are on the first card
         let m = self.m.clone();
-        let (t, pos, k, s, eps) = (ids.len(), self.tokens.len(), self.k, self.main, m.eps);
+        let (t, pos, eps) = (ids.len(), self.tokens.len(), m.eps);
+        let mut k = self.k;
+        let mut s = self.main;
         let (_, p_ple_rows) = self.ple_rows();
         for (i, &id) in ids.iter().enumerate() { unsafe { *self.h_ids.add(i) = word(id) }; }
         s.launch(k.d_embed, (t as u32, 1), (H / 32) as u32, &Embed { table: m.embed_dev, ids: p(self.h_ids), st: self.sc.st, past: self.sc.past + (pos * 4) as Ptr });
@@ -2642,7 +2840,16 @@ impl Engine {
         let attn_layers: Vec<(usize, usize)> = m.blocks.iter().enumerate().filter_map(|(b, blk)| if let Mixer::Attn(a) = &blk.mixer { Some((b, a.layer)) } else { None }).collect();
         if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
         let mut attn_at = 0usize;
+        let cut = m.cut().unwrap_or(m.blocks.len());
         for (b, blk) in m.blocks.iter().enumerate() {
+            if b == cut && self.half.is_some() {
+                // the seam of the prompt: the first card's blocks are done and have added their experts back, the
+                // stream crosses, and the second card goes on with its own normalization of the crossed stream
+                self.cross(t);
+                self.with_half();
+                k = self.k;
+                s = self.main;
+            }
             self.report_layer(b, m.blocks.len(), t);
             if b == 1 && self.near.on { table = self.near_ready(ids, next.take().unwrap()); }
             if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {

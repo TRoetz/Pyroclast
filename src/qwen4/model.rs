@@ -96,7 +96,7 @@ pub struct Model {
     pub ctx: usize,
     pub vram: usize,
     pub vram1: usize,         // `--gpu both`: what the second card holds
-    rot1: Ptr,                // the second card's own copy of the rotations, 0 on one card
+    pub rot1: Ptr,                // the second card's own copy of the rotations, 0 on one card
     s1: Option<Stream>,       // the second card's stream, if split
     pub draft: Option<Draft>,
     pub rows: Option<Rows>,   // the n-gram table, if it stays on the SSD
@@ -755,7 +755,8 @@ impl Model {
         let mut vram1 = l1.as_ref().map_or(0, |l1| l1.v.total);
         let mut kinds = std::mem::take(&mut l.kinds);
         kinds.extend(l1.as_mut().map_or(vec![], |l1| std::mem::take(&mut l1.kinds)));
-        let draft = match draft { None => None, Some(g) => { let (d, n, jobs) = match card2 { None => Draft::load(g, threads, (four, nv, iq), sort, &mut kinds, l.dev)?, Some(card2) => hip::on(card2, || Draft::load(g, threads, (four, nv, iq), sort, &mut kinds, card2))? }; if cut.is_some() { vram1 += n; } else { vram += n; } later[1] = jobs; Some(d) } };
+        // `--gpu both` (cut) turns guessing off, so the draft head would only take up room on the second card: it is not loaded.
+        let draft = if cut.is_some() { None } else { match draft { None => None, Some(g) => { let (d, n, jobs) = match card2 { None => Draft::load(g, threads, (four, nv, iq), sort, &mut kinds, l.dev)?, Some(card2) => hip::on(card2, || Draft::load(g, threads, (four, nv, iq), sort, &mut kinds, card2))? }; vram += n; later[1] = jobs; Some(d) } } };
         for b in blocks[..split].iter_mut() {
             for m in [&mut b.amix.down, &mut b.amix.up, &mut b.fmix.down, &mut b.fmix.up, &mut b.moe.router, &mut b.moe.s1, &mut b.moe.s2] { fix(m, &scales); }
             match &mut b.mixer { Mixer::Gdn(g) => { fix(&mut g.proj, &scales); fix(&mut g.ba, &scales); g.rest.iter_mut().for_each(|m| fix(m, &scales)); fix(&mut g.out, &scales); } Mixer::Attn(a) => { fix(&mut a.proj, &scales); fix(&mut a.idx, &scales); a.rest.iter_mut().for_each(|m| fix(m, &scales)); fix(&mut a.out, &scales); } }
@@ -830,7 +831,7 @@ impl Model {
         }
         // Of an expert that stays on the SSD, what lies apart is needed all the same: it is read once, into a spare place. Only the
         // model's layers are looked at: the draft head's experts never stay on the SSD.
-        let miss: Vec<usize> = (0..(BLOCKS - base) * EXPERTS).filter(|&e| skip[e] && self.store_of(pool).apart.get(e / EXPERTS).is_some_and(|a| a.1 > 0)).collect();
+        let miss: Vec<usize> = (0..skip.len()).filter(|&e| skip[e] && self.store_of(pool).apart.get(e / EXPERTS).is_some_and(|a| a.1 > 0)).collect();
         if !miss.is_empty() {
             let (next, err) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(None));
             let me = &*self;
