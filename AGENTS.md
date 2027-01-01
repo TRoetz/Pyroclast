@@ -63,7 +63,10 @@ Layout:
 Rules of the road:
 
 - Only one engine fits in VRAM/RAM. Never start a second Pyroclast (its `bench`/`check`/`same`/`profile`
-  load the model too) while the server is up, and stop the server before running them.
+  load the model too) while the server is up, and stop the server before running them. The exception is two
+  cards: two `serve` run side by side when each is budgeted by hand — `--gpu 0` and `--gpu 1`, `--ram G
+  --park 2` each, their own `--port`, and `--learn off` when runs are compared. The word table stays on the
+  drive then; that is what the arithmetic of two engines leaves, not a fault.
 - Every measured number needs its machine and settings. Run `python tools/bench.py` and keep the run
   under `docs/bench-results/`; never paste a number you did not measure.
 - Speed must never come from lower precision, skipped experts or approximations: `check` (both paths

@@ -869,7 +869,10 @@ impl Model {
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
         let (pool, e) = self.seat_of(id);
         let base = match pool { 1 => self.cut.expect("seat 1 without a cut"), _ => 0 };
-        let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: e, e1: e + 1, which };
+        // The job reads one expert of one block: its place in the tensor is the expert's number within the block, and `run` puts what it
+        // reads in the store at (b - base) * EXPERTS + that, which is `e` again. Passing `e` itself read past the tensor and marked another expert.
+        let l = e % EXPERTS;
+        let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: l, e1: l + 1, which };
         run(g, &j, buf, std::ptr::null_mut(), s, self.store_of(pool), [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds, base)
     }
     /// How many experts there are, the draft head's included.
