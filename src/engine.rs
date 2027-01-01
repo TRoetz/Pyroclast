@@ -415,6 +415,33 @@ pub struct Engine {
     came: AtomicU64, // bytes that came from the card for prompts
     times: [f64; 6], // prefill: wait for routing, plan, launch, cpu, sync, total
     #[allow(dead_code)] near: Near, // Qwen4: rows of its table; NemoChonk: rare words that its draft head may guess
+    /// `--gpu both`: everything that belongs to the second card. `with_half` swaps these with the matching fields of the
+    /// Engine, so that code reading `self.k`, `self.main`, `self.sc`, `self.arena`, ... works on whichever card is current.
+    half: Option<SplitHalf>,
+    second: bool, // whether the per-card fields above are the second card's right now
+    /// The crossing between the cards: card 0 records it after copying, card 1 waits for it before it reads.
+    x_ev: Event,
+}
+
+/// `--gpu both`: the second card's kernels, streams, scratch, arena and state. Held in `Engine::half`; `with_half` swaps it
+/// with the Engine's own fields, so the two cards take turns being "the" card and no code has to know which is which.
+struct SplitHalf {
+    k: Kernels,
+    kt: Batched,
+    main: Stream,
+    copy: Stream,
+    back: Stream,
+    sc: Scratch,
+    small: Scratch,
+    arena: Ptr,
+    arena_len: usize,
+    lent: Ptr,
+    table: Ptr,
+    kv_end: Ptr,
+    state: [Ptr; RING],
+    n_slots: usize,
+    sizes: Sizes,
+    ev: Vec<Event>,
 }
 unsafe impl Send for Engine {}
 
@@ -522,8 +549,10 @@ pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
-    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>) -> Result<Engine, String> {
+    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>) -> Result<Engine, String> {
         if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
+        // `--gpu both`: the model was loaded across two cards, and the split has its own way up, card by card
+        if let Some(cut) = cut_of(&m) { return new_split(m, opt, load, cut); }
         let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         let (main, copy) = (Stream::new(), Stream::new());
@@ -676,7 +705,7 @@ impl Engine {
         held = m.all() - skip.iter().filter(|&&s| s).count();
         for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
         let taken = seats.at(places);
-        load(&mut m, (seats, places), direct, &skip)?;
+        load(&mut m, 0, (seats, places), direct, &skip)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
         if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, taken as f64 / g); }
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, counted: habit.as_ref().map(|_| Habit::new(ALL)), last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], idle: vec![], lone: lone.clone() };
@@ -697,6 +726,7 @@ impl Engine {
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
             cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], longest_chunk: c, opt, pcie: 0.0, ram: 0.0, sent: AtomicU64::new(0), came: AtomicU64::new(0), times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
+            half: None, second: false, x_ev: Event::new(),
         };
         if e.m.store.on_ssd {
             let (m, s) = (e.m.clone(), e.copy);
@@ -732,6 +762,55 @@ impl Engine {
         if FORESEEN > 0 { e.main.zero(e.table + (ALL * 4) as Ptr, FORESEEN); e.main.sync(); }
         e.start_service();
         Ok(e)
+    }
+
+    /// `--gpu both`: makes the second card the present one, or the first again; `second` says which it is now.
+    fn with_half(&mut self) {
+        let Some(h) = self.half.as_mut() else { return };
+        std::mem::swap(&mut self.k, &mut h.k);
+        std::mem::swap(&mut self.kt, &mut h.kt);
+        std::mem::swap(&mut self.main, &mut h.main);
+        std::mem::swap(&mut self.copy, &mut h.copy);
+        std::mem::swap(&mut self.back, &mut h.back);
+        std::mem::swap(&mut self.sc, &mut h.sc);
+        std::mem::swap(&mut self.small, &mut h.small);
+        std::mem::swap(&mut self.arena, &mut h.arena);
+        std::mem::swap(&mut self.arena_len, &mut h.arena_len);
+        std::mem::swap(&mut self.lent, &mut h.lent);
+        std::mem::swap(&mut self.table, &mut h.table);
+        std::mem::swap(&mut self.kv_end, &mut h.kv_end);
+        std::mem::swap(&mut self.state, &mut h.state);
+        std::mem::swap(&mut self.n_slots, &mut h.n_slots);
+        std::mem::swap(&mut self.ev, &mut h.ev);
+        std::mem::swap(&mut self.sizes, &mut h.sizes);
+        self.second = !self.second;
+    }
+
+    /// `--gpu both`: the bytes a checkpoint holds - both cards' state rings in the split, the one on a single card.
+    fn state_n(&self) -> usize { if self.half.is_some() { 2 * STATE } else { STATE } }
+    /// Copies the present state - in the split both cards' rings, one after another - into `buf`.
+    fn save_state(&self, buf: *mut u8) {
+        self.main.copy_d2h(buf, self.state[self.ring], STATE);
+        if let Some(h) = &self.half { h.main.copy_d2h(unsafe { buf.add(STATE) }, h.state[self.ring], STATE); h.main.sync(); }
+        self.main.sync();
+    }
+    /// The reverse of `save_state`: `buf` goes back into both cards' rings.
+    fn load_state(&self, buf: *mut u8) {
+        self.main.copy_h2d(self.state[self.ring], buf, STATE);
+        if let Some(h) = &self.half { self.main.copy_h2d(h.state[self.ring], unsafe { buf.add(STATE) }, STATE); h.main.sync(); }
+        self.main.sync();
+    }
+    /// Both cards' state rings, zeroed.
+    fn zero_state(&self) {
+        self.main.zero(self.state[self.ring], STATE);
+        if let Some(h) = &self.half { h.main.zero(h.state[self.ring], STATE); h.main.sync(); }
+        self.main.sync();
+    }
+    /// The present state into a Vec: in the split, both cards' rings.
+    fn grab_state(&self) -> Vec<u8> {
+        let mut v = grab(self.main, self.state[self.ring], STATE);
+        if let Some(h) = &self.half { let w = grab(h.main, h.state[self.ring], STATE); v.extend_from_slice(&w); }
+        v
     }
 
     fn sharing(&self) -> Option<Share> {
@@ -897,6 +976,7 @@ impl Engine {
     /// gets there late: with two parts the copies, and then the GPU, spent their time waiting for each other. The parts are the
     /// slots of the idlest experts, and are given back with the expert they held last. Streams must be idle.
     fn ring_of(&mut self, parts: usize) {
+        if self.half.is_some() { return; } // no staging ring: every expert has a slot of its own
         if self.sizes.classes() > 1 { return self.lent_ring(parts); }
         self.finish_swap();
         let svc = self.svc.clone();
@@ -939,6 +1019,8 @@ impl Engine {
         for (i, &s) in c.table.iter().enumerate() { unsafe { *self.h_table.add(i) = if s >= 0 { self.sizes.number(s as usize) } else { self.outside(i) } }; } // the GPU knows a slot or none
         self.main.copy_h2d(self.table, self.h_table as *const u8, c.table.len() * 4);
         self.main.sync();
+        // `--gpu both`: every card's table holds the whole host table; each card's router reads its own layers' entries
+        if let Some(h) = &self.half { h.main.copy_h2d(h.table, self.h_table as *const u8, c.table.len() * 4); h.main.sync(); }
     }
     fn slot(&self, s: usize) -> Ptr { if s >= LENT { self.lent + ((s - LENT) * self.sizes.large()) as Ptr } else { self.arena + self.sizes.at(s) as Ptr } }
     /// Bytes of the places where an expert like `e` may be.
@@ -987,6 +1069,8 @@ impl Engine {
     }
     /// The experts give way until `bytes` are free at the end of the arena, or get their places back.
     fn slots_for(&mut self, bytes: usize) {
+        // `--gpu both`: every expert lives in VRAM and gives way to nothing; the KV reservation was sized for the whole context
+        if self.half.is_some() { return; }
         let n = self.sizes.fit(self.arena_len - bytes.min(self.arena_len));
         if n == self.n_slots { return; }
         self.n_slots = n;
@@ -1215,6 +1299,24 @@ impl Engine {
         let (n, bin) = (m.slot(), hip::host_alloc(m.slot(), false));
         let (mut vram, mut ram, mut both, mut ssd) = (0, 0, 0, 0);
         let g = self.svc.cache.lock().unwrap();
+        if self.half.is_some() {
+            // `--gpu both`: every expert has a slot of its own in VRAM, on the card its seat names; the two cards' experts are two runs
+            let table = g.0.table.clone();
+            drop(g);
+            let (mut checked, mut present) = (0, None);
+            for e in 0..m.all() {
+                let s = table[e];
+                if s < 0 { return Err(format!("expert {e} has no slot of its own")); }
+                let on = card_of(&m, e);
+                if present != Some(on) { if on == 1 { if !self.second { self.with_half(); } } else if self.second { self.with_half(); } present = Some(on); }
+                self.copy.copy_d2h(bin, self.slot(s as usize), n.min(self.place(e)));
+                self.copy.sync();
+                if !sum_right(&m, e, unsafe { std::slice::from_raw_parts(bin, m.size(e)) }) { return Err(format!("expert {e} has other bytes in VRAM slot {s}")); }
+                checked += 1;
+            }
+            hip::host_free(bin);
+            return Ok(format!("all {checked} experts have the bytes of the file, in VRAM across the two cards"));
+        }
         for e in 0..m.all() {
             let (s, has) = (g.0.table[e], m.store.has(e));
             if s >= 0 {
@@ -1256,9 +1358,11 @@ impl Engine {
     /// Queues one pass over `n` consecutive tokens (1 to `widest`), whose ids are at `ids` (GPU or page-locked memory), from
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
-        let (m, s, sc, step) = (self.m.clone(), self.main, &self.sc, self.step);
+        let (m, step) = (self.m.clone(), self.step);
         self.svc.target.store(seq_of(self.step + 1, 0), Release); // the GPU may start before all is queued, and then needs answers
-        self.graph(ids, pos, n, None);
+        if self.second { self.with_half(); } // the graph wants the first card to be the present one
+        self.graph(ids, pos, n, None); // ends on the card that finishes the layers: the second in the split, the first on one card
+        let (s, sc) = (self.main, &self.sc); // read again: the graph leaves the other card present, and the head is there
         let lg = self.logits_at(step, n, 0);
         if want_logits || sample.is_some() { self.gemv(&m.head, sc.xa, lg, n); }
         if let Some((sp, us)) = sample { self.draw(lg, step, 0, n, sp, us); }
@@ -1363,9 +1467,9 @@ impl Engine {
     }
     /// The present chat may have a wrong state: it is forgotten, and so are chats set aside whose states hold something that is no number.
     fn start_over(&mut self, why: &str) {
-        let v = grab(self.main, self.state[self.ring], STATE);
+        let v = self.grab_state();
         let bad: Vec<usize> = v.chunks_exact(4).enumerate().filter(|x| !sound(x.1)).map(|x| x.0).collect();
-        eprintln!("  after {} tokens: {why}.{}", self.tokens.len(), if bad.is_empty() { String::new() } else { format!(" In the state {} of {} numbers are not finite, from {} to {}", bad.len(), STATE / 4, bad[0], bad[bad.len() - 1]) });
+        eprintln!("  after {} tokens: {why}.{}", self.tokens.len(), if bad.is_empty() { String::new() } else { format!(" In the state {} of {} numbers are not finite, from {} to {}", bad.len(), v.len() / 4, bad[0], bad[bad.len() - 1]) });
         self.reset();
         self.parked.retain(|p| sound(&p.state) && p.marks.iter().all(|m| sound(&m.2)));
     }
@@ -1982,8 +2086,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let at = (b * self.kvb) as Ptr;
             self.main.launch(self.k.d_copy, (groups(self.kvb, 4096), 1), 256, &Cp { dst: self.kv_end - at, src: self.chats[j].kv_end - at });
         }
-        self.main.copy_h2d(self.state[self.ring], self.chats[j].marks[k].buf, STATE);
-        self.main.sync();
+        self.load_state(self.chats[j].marks[k].buf);
         self.tokens = self.chats[j].tokens[..pos].to_vec();
         self.restored();
         self.mark(true);
@@ -2281,10 +2384,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let pos = self.marks.last().map_or(0, |m| m.pos);
         self.main.sync();
         match self.marks.last() {
-            Some(m) => self.main.copy_h2d(self.state[self.ring], m.buf, STATE),
-            None => self.main.zero(self.state[self.ring], STATE),
+            Some(m) => self.load_state(m.buf),
+            None => self.zero_state(),
         }
-        self.main.sync();
         self.pairs = self.pairs.saturating_sub(self.tokens.len() - pos);
         self.last_n = 0;
         self.tokens.truncate(pos);
@@ -2306,6 +2408,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures (and their places).
     pub fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
+        if self.half.is_some() && !pictures.is_empty() { return Err("--gpu both does not read pictures yet; run it without the split for vision".into()); }
         for (at, p) in pictures {
             let blocks = at.div_ceil(KV_POS).max(1);
             let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb + 2 * blocks.saturating_sub(self.win) * self.kv_stage } else { blocks * self.kvb };
@@ -2488,8 +2591,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     pub fn reset(&mut self) {
         self.main.sync();
         self.forget();
-        self.main.zero(self.state[self.ring], STATE);
-        self.main.sync();
+        self.zero_state();
         self.tokens.clear();
         self.turned();
         (self.pairs, self.last_n) = (0, 0);
@@ -2517,8 +2619,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.spare.push(m.buf);
         }
         let buf = self.spare.pop().unwrap();
-        self.main.copy_d2h(buf, state, STATE);
-        self.main.sync();
+        if self.half.is_some() { self.save_state(buf); } else { self.main.copy_d2h(buf, state, STATE); self.main.sync(); }
         self.marks.push(Checkpoint { pos, buf, base });
     }
 
@@ -2536,6 +2637,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     /// After the router: the experts' inputs of `t` tokens (sc.lat) to RAM beside the main queue. The CPU waits for them in
     /// `experts`; nothing writes sc.lat before the layer has taken the CPU's results.
     fn lat_to_ram(&self, t: usize) {
+        if self.half.is_some() { return; } // no CPU experts: nothing reads sc.lat from RAM
         self.main.record(self.lat_ready);
         self.back.wait_event(self.lat_ready);
         self.back.copy_d2h(self.h_lat as *mut u8, self.sc.lat, t * XI * 2);
@@ -2643,9 +2745,18 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         };
         self.lent = at - lent as Ptr;
         self.sc = self.small.sized(&mut |n| { let p = at; at += n.next_multiple_of(4096) as Ptr; p }, c, 0);
+        // `--gpu both`: the second card reads its own layers from its own arena, so it gets its own scratch as well
+        let held = self.others() + self.chats[self.cur].held;
+        let kvb = self.kvb;
+        if let Some(h) = &mut self.half {
+            let mut at1 = h.arena + (h.arena_len - held * kvb) as Ptr - size as Ptr;
+            h.lent = at1 - lent as Ptr;
+            h.sc = h.small.sized(&mut |n| { let p = at1; at1 += n.next_multiple_of(4096) as Ptr; p }, c, 0);
+        }
         // these slots take any expert, so all have to be of one size
         let per = if self.sizes.classes() == 1 { AHEAD_TOKENS } else { usize::MAX };
-        self.set_ahead((t / per).min(self.missing() * 4 / 3).min(self.loose() / 8));
+        let ahead = if self.half.is_some() { 0 } else { (t / per).min(self.missing() * 4 / 3).min(self.loose() / 8) };
+        self.set_ahead(ahead);
     }
     /// How many experts of a layer are not in VRAM, on average.
     fn missing(&self) -> usize { (MOE * EXPERTS).saturating_sub(self.n_slots).div_ceil(MOE) }

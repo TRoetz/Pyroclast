@@ -8,6 +8,13 @@ use super::kvq;
 use super::model::{rows_of, NOTHING};
 use crate::rows::Batch as Fetch;
 use crate::picture::Places;
+
+/// `--gpu both`: where the second card's layers begin. `Model::load` sets the cut from `--gpu both`; one card has none.
+fn cut_of(m: &Model) -> Option<usize> { m.cut() }
+fn new_split(_m: Model, _opt: Options, _load: &dyn Fn(&mut Model, usize, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>, _cut: usize) -> Result<Engine, String> { Err("--gpu both: the split across two cards is not finished".into()) }
+/// Which card expert `e` lives on, and whether its bytes in VRAM are still the file's (`--gpu both` only).
+fn card_of(m: &Model, e: usize) -> usize { m.seat_of(e).0 }
+fn sum_right(m: &Model, e: usize, bytes: &[u8]) -> bool { let (c, l) = m.seat_of(e); m.store_of(c).right(l, bytes) }
 const LOW_SPLIT: usize = 8; // parts of its long rows; kernels know this number too
 /// Widths of a routed expert: input, middle, output; and its GPU groups per 64 tokens.
 const XI: usize = H;

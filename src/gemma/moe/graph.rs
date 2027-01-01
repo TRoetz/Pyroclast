@@ -4,6 +4,12 @@
 use super::super::kvq::{which, Form};
 use super::super::{cut, far, pieces, tops, units, Attn, Spans, FAR, GROUP, NEAR, PIECE, PROMPT, UNITS, WINDOW};
 
+/// `--gpu both` splits a Qwen4 model across two cards. The other families do not split: `cut_of` is None, so `new_split` is never reached.
+fn cut_of(_m: &Model) -> Option<usize> { None }
+fn new_split(_m: Model, _opt: Options, _load: &dyn Fn(&mut Model, usize, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>, _cut: usize) -> Result<Engine, String> { Err("--gpu both splits a Qwen4 model across two cards only".into()) }
+fn card_of(_m: &Model, _e: usize) -> usize { 0 }
+fn sum_right(m: &Model, e: usize, bytes: &[u8]) -> bool { m.store.right(e, bytes) }
+
 const KX: usize = 8;
 /// Numbers in an expert's input, and its result.
 const XI: usize = H;

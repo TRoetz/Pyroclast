@@ -562,11 +562,12 @@ struct Kernels { norm: Kernel, gemm: Kernel, gemm_q8: Kernel, split: Kernel, dot
 /// f32 values that are bf16 ones written out: exact, or an error.
 fn exact_bf16(v: &[f32], name: &str) -> Result<Vec<u16>, String> { v.iter().map(|x| if x.to_bits() & 0xFFFF == 0 { Ok((x.to_bits() >> 16) as u16) } else { Err(format!("{name} has more precision than expected")) }).collect() }
 
-/// The same for a matrix as it lies in the file. F16 files are made from BF16 weights, whose 8 digits fit into F16's 11: turned back,
-/// they are what they were. The picture readers calculate with BF16.
+/// The same for a matrix as it lies in the file. F16 and F32 files are made from BF16 weights, whose 8 digits fit into F16's 11 and F32's 24:
+/// turned back, they are what they were. A file with more precision than that gets an error, never a rounding. The picture readers calculate with BF16.
 pub fn as_bf16<'a>(d: &'a [u8], ty: u32, name: &str) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     if ty == gguf::BF16 { return Ok(d.into()); }
-    let v: Vec<f32> = d.chunks_exact(2).map(|c| gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+    let v: Vec<f32> = if ty == gguf::F32 { d.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
+        else { d.chunks_exact(2).map(|c| gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect() };
     Ok(exact_bf16(&v, name)?.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>().into())
 }
 /// Whether the picture reader in this file can be used, from its list of tensors alone: said at the start, not at the first picture.
@@ -804,7 +805,7 @@ pub fn eyes_test() -> Result<(), String> {
 }
 
 /// `pyroclast see FILE`: the picture reader alone, without the language model.
-pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>, memory: EyesMemory) -> Result<(), String> {
+pub fn see(reader: &Path, file: &str, out: Option<&str>, card: hip::Want, memory: EyesMemory) -> Result<(), String> {
     let g = Gguf::open(reader)?;
     match Kind::of(&g) {
         Some(Kind::Nemo) => see_with::<Eyes>(Kind::Nemo, reader, file, out, card, memory),
@@ -818,7 +819,7 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>, me
 }
 /// Whether `need` more bytes fit on the card beside `used` GiB, with some left for Windows.
 fn fits(need: usize, used: f64, total: usize) -> bool { let g = (1u64 << 30) as f64; used + need as f64 / g <= total as f64 / g - 0.6 }
-fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>, card: Option<usize>, memory: EyesMemory) -> Result<(), String> {
+fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>, card: hip::Want, memory: EyesMemory) -> Result<(), String> {
     let t = std::time::Instant::now();
     let img = open(&std::fs::read(file).map_err(|e| format!("{file}: {e}"))?)?;
     let p = Picture::new(kind, 0, &img)?;
@@ -894,6 +895,14 @@ mod tests {
         assert_eq!(base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(base64("aGVs\nbG8h").unwrap(), b"hello!");
         assert!(base64("a*b").is_err());
+    }
+    #[test] fn f32_files_turn_back_to_bf16() {
+        // F32 picture readers are upcasts of BF16 weights: the low half of every number is zero, and it turns back to what it was
+        let d: Vec<u8> = [1.0f32, -2.5, 0.375].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let want: Vec<u8> = [0x3F80u16, 0xC020, 0x3EC0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(&*as_bf16(&d, gguf::F32, "x").unwrap(), want.as_slice());
+        // a file with more precision than BF16 gets an error, never a rounding
+        assert!(as_bf16(&1.1f32.to_le_bytes(), gguf::F32, "x").is_err());
     }
     #[test] fn eyes_memory_fallback() {
         let need = 3usize << 30;

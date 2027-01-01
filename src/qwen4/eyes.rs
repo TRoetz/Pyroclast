@@ -72,7 +72,7 @@ fn contents(i: usize) -> (Vec<(String, Part)>, Vec<String>) {
 }
 fn matrix<'a>(g: &'a Gguf, name: &str, p: Part) -> Result<&'a gguf::Tensor, String> {
     let t = g.tensor(&format!("{name}.weight"))?;
-    if ![gguf::BF16, gguf::F16].contains(&t.ty) || t.count() != p.1 * p.2 { return Err(format!("{name}: unexpected type or size")); }
+    if ![gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) || t.count() != p.1 * p.2 { return Err(format!("{name}: unexpected type or size")); }
     Ok(t)
 }
 /// Fills a piece: every matrix with its rows filled up and what it adds behind them, then the norms.

@@ -31,6 +31,12 @@ use super::experts::PIECES;
 use super::iq::Layout;
 use crate::signs::Signs;
 use super::model::{FEW, SHORT}; // the draft head proposes the most common tokens: the first rows of the output head
+
+/// `--gpu both` splits a Qwen4 model across two cards. The other families do not split: `cut_of` is None, so `new_split` is never reached.
+fn cut_of(_m: &Model) -> Option<usize> { None }
+fn new_split(_m: Model, _opt: Options, _load: &dyn Fn(&mut Model, usize, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>, _cut: usize) -> Result<Engine, String> { Err("--gpu both splits a Qwen4 model across two cards only".into()) }
+fn card_of(_m: &Model, _e: usize) -> usize { 0 }
+fn sum_right(m: &Model, e: usize, bytes: &[u8]) -> bool { m.store.right(e, bytes) }
 const EXTRA: usize = 4096; // rare words, from row FEW on, that it may propose besides because the chats have shown them; whole groups of `s_max`
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
 /// Bytes of a key and of a value: of one position in one layer. With fewer bits, 32 elements share a scale (kernels/kvq.h).

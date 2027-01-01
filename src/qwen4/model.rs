@@ -78,6 +78,8 @@ pub struct Model {
     pub head: Mat,
     pub rot: Ptr,             // rotations by 0..1023 positions, then by 0..1023 times 1024, 32 pairs of cos and sin each
     pub store: Store,         // the experts in RAM, by block * EXPERTS + e
+    cut: Option<usize>,       // `--gpu both`: the first block of the second card, None on one card
+    store1: Option<Store>,    // `--gpu both`: the second card's experts in RAM
     classes: (Vec<u8>, Sizes), // Flash-Next and `Sort::Any`: the layers' experts differ in size
     names: Vec<String>,       // of the experts' tensors, by block and part: for those that stay on the SSD
     pub source: Option<Gguf>, // the model file, if there are any
@@ -93,6 +95,9 @@ pub struct Model {
     pub eps: f32,
     pub ctx: usize,
     pub vram: usize,
+    pub vram1: usize,         // `--gpu both`: what the second card holds
+    rot1: Ptr,                // the second card's own copy of the rotations, 0 on one card
+    s1: Option<Stream>,       // the second card's stream, if split
     pub draft: Option<Draft>,
     pub rows: Option<Rows>,   // the n-gram table, if it stays on the SSD
 }
@@ -120,10 +125,16 @@ impl Model {
     pub fn timed(&self) -> Option<(f64, f64)> { if self.nv || self.iq { None } else if self.four { Some(kq::TIMED) } else { Some(experts::TIMED) } }
     /// Bytes of expert `id`, at most a slot.
     pub fn size(&self, id: usize) -> usize { if self.sort == Sort::Any { any::used(self.kinds[id / EXPERTS] as usize) } else if self.four { kq::used(self.kinds[id / EXPERTS] as usize) } else { self.slot() } }
-    pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
+    /// Which store expert `id` is in, and its number there. `--gpu both`: the second card's layers are in `store1`.
+    pub fn seat_of(&self, id: usize) -> (usize, usize) { match self.cut { Some(c) if id >= c * EXPERTS => (1, id - c * EXPERTS), _ => (0, id) } }
+    /// `--gpu both`: the layer where the second card begins, or None on one card.
+    pub fn cut(&self) -> Option<usize> { self.cut }
+    pub fn store_of(&self, pool: usize) -> &Store { if pool == 1 { self.store1.as_ref().expect("the second card's experts are not loaded yet") } else { &self.store } }
+    fn store_mut(&mut self, pool: usize) -> &mut Store { if pool == 1 { self.store1.as_mut().expect("the second card's experts are not loaded yet") } else { &mut self.store } }
+    pub fn expert(&self, id: usize) -> *const u8 { let (p, e) = self.seat_of(id); self.store_of(p).at(e) }
     /// In how many pieces the second matrices of a layer's experts are calculated while writing.
     pub fn pieces(&self, _: usize) -> usize { maths::PIECES }
-    pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: if self.iq { maths::IQ + self.kinds[id / EXPERTS] as usize } else if self.nv { maths::NV } else if self.sort == Sort::Any { maths::ANY + self.kinds[id / EXPERTS] as usize } else if self.four { self.kinds[id / EXPERTS] as usize + 1 } else { 0 }, more: self.store.apart.get(id / EXPERTS).map_or(std::ptr::null(), |&(p, each)| p.wrapping_add(id % EXPERTS * each)) } }
+    pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: if self.iq { maths::IQ + self.kinds[id / EXPERTS] as usize } else if self.nv { maths::NV } else if self.sort == Sort::Any { maths::ANY + self.kinds[id / EXPERTS] as usize } else if self.four { self.kinds[id / EXPERTS] as usize + 1 } else { 0 }, more: { let (p, e) = self.seat_of(id); self.store_of(p).apart.get(e / EXPERTS).map_or(std::ptr::null(), |&(p, each)| p.wrapping_add(e % EXPERTS * each)) } } }
     /// What the experts of a token read in block `b`: first and second matrix.
     pub fn experts_bytes(&self, b: usize) -> (usize, usize) {
         if self.iq { return (KX * iq::size(iq::N1), KX * iq::size(iq::N2)); }
@@ -225,11 +236,11 @@ enum Job {
 }
 
 /// `exact`: refuse weights that f16 cannot hold. Only the draft head, whose guesses are all checked, may round.
-struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: Vram, s: Stream, halves: usize, exact: bool, four: bool, sort: Sort, nv: bool, iq: bool, kinds: Vec<u16> }
+struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: Vram, s: Stream, dev: i32, halves: usize, exact: bool, four: bool, sort: Sort, nv: bool, iq: bool, kinds: Vec<u16> }
 impl Loader<'_> {
     /// `dry`: only to find out whether the file fits, and what it needs: nothing is read, and the graphics card is not touched.
     fn new(g: &Gguf, exact: bool, (four, nv, iq): (bool, bool, bool), sort: Sort, dry: bool) -> Loader<'_> {
-        Loader { g, jobs: vec![], v: if dry { Vram::counting() } else { Vram::new() }, s: if dry { Stream::nowhere() } else { Stream::new() }, halves: 0, exact, four, sort, nv, iq, kinds: vec![] }
+        Loader { g, jobs: vec![], v: if dry { Vram::counting() } else { Vram::new() }, s: if dry { Stream::nowhere() } else { Stream::new() }, dev: 0, halves: 0, exact, four, sort, nv, iq, kinds: vec![] }
     }
     fn dev<T>(&mut self, v: &[T]) -> Ptr {
         let n = std::mem::size_of_val(v);
@@ -361,12 +372,12 @@ impl Loader<'_> {
     /// Reads everything that was planned but the experts, whose jobs it returns, with the factors.
     fn run(&mut self, threads: usize, embed: *mut u8, ple: *mut u8) -> Result<(Vec<f32>, Vec<Job>), String> {
         let (later, now) = std::mem::take(&mut self.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
-        Ok((run_all(self.g, now, threads, &Store::none(), [embed, ple], self.halves, (self.four, self.nv, self.iq), &self.kinds, false)?, later))
+        Ok((run_all(self.g, now, threads, &Store::none(), [embed, ple], self.halves, (self.four, self.nv, self.iq), &self.kinds, false, self.dev, 0)?, later))
     }
 }
 /// Runs the jobs in file order, so the drive sees long sequential runs. Returns the factors.
 #[allow(clippy::too_many_arguments)]
-fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, [embed, ple]: [*mut u8; 2], halves: usize, file: (bool, bool, bool), kinds: &[u16], together: bool) -> Result<Vec<f32>, String> {
+fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, [embed, ple]: [*mut u8; 2], halves: usize, file: (bool, bool, bool), kinds: &[u16], together: bool, dev: i32, base: usize) -> Result<Vec<f32>, String> {
     // expert by expert if they need a place only until they are whole
     if together { jobs.sort_by_key(|j| if let Job::Experts { b, e0, which, .. } = j { (*b, *e0, *which) } else { (0, 0, 0) }); } else { jobs.sort_by_key(|j| { let (n, f) = match j { Job::Q8 { name, from, .. } => (name.as_str(), *from), Job::Pair { gate, .. } => (gate.as_str(), 0), Job::Head { name, from, .. } => (*name, *from), Job::Rows { name, from, .. } => (name.as_str(), *from), Job::Half { parts, .. } => (parts[0].0.as_str(), 0), Job::Experts { name, e0, .. } => (name.as_str(), *e0), Job::Table { name, from, .. } => (*name, *from), Job::Words { from, .. } => ("token_embd.weight", *from) }; let t = g.tensor(n).unwrap(); (t.file, t.off, f) }); }
     let next = AtomicUsize::new(0);
@@ -376,12 +387,12 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, [embed, 
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| {
-                hip::bind_thread();
+                hip::bind_to(dev);
                 let s = Stream::new();
                 let stage = hip::host_alloc(STAGE, false);
                 let mut buf = Aligned::new();
                 while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
-                    if let Err(e) = run(g, j, &mut buf, stage, &s, store, host, &scales, file, kinds) { *err.lock().unwrap() = Some(e); break; }
+                    if let Err(e) = run(g, j, &mut buf, stage, &s, store, host, &scales, file, kinds, base) { *err.lock().unwrap() = Some(e); break; }
                 }
                 s.sync();
                 hip::host_free(stage);
@@ -393,7 +404,7 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, [embed, 
 const STAGE: usize = 9 << 20;
 
 #[allow(clippy::too_many_arguments)]
-fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, host: [usize; 3], scales: &Mutex<Vec<f32>>, (four, nv, iq): (bool, bool, bool), kinds: &[u16]) -> Result<(), String> {
+fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, host: [usize; 3], scales: &Mutex<Vec<f32>>, (four, nv, iq): (bool, bool, bool), kinds: &[u16], base: usize) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at, order } => {
             let k = to.k;
@@ -510,15 +521,15 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                         else { w.copy_from_slice(&numbers(t, x)); }
                         iq::round(&w)
                     };
-                    let to = unsafe { iq::parts(store.load_to(b * EXPERTS + e).add(at), all) };
+                    let to = unsafe { iq::parts(store.load_to((b - base) * EXPERTS + e).add(at), all) };
                     unsafe { iq::store(&block, to, q * (k / 256) + c / 8, |j| place(q, c + j, k / 32)) };
                 }
-                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, iq::SLOT, stage, s); }
+                for e in *e0..*e1 { store.loaded((b - base) * EXPERTS + e, iq::SLOT, stage, s); }
                 return Ok(());
             }
             if nv {
                 let (k, all, base) = if *which < 2 { (H, nv::N1, 0) } else { (M, nv::N2, nv::DOWN_AT) };
-                let dst: Vec<*mut u8> = (*e0..*e1).map(|e| store.load_to(b * EXPERTS + e)).collect();
+                let dst: Vec<*mut u8> = (*e0..*e1).map(|e| store.load_to((b - base) * EXPERTS + e)).collect();
                 // where the 32 weights from weight `i` of expert `e0 + e` on go
                 let to = |e: usize, i: usize| { let (r, c) = (i / k, i % k / 32); (unsafe { dst[e].add(base) }, place(if *which < 2 { pair_row(*which, r) } else { r }, c, k / 32)) };
                 // every expert has a factor for each of its three matrices
@@ -547,7 +558,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                         // what follows the factors belongs to no matrix: the same bytes in every copy
                         if *which == 0 { std::ptr::write_bytes(dst[i].add(nv::FACTORS_AT + 12), 0, nv::SLOT - nv::FACTORS_AT - 12); }
                     }
-                    store.loaded(b * EXPERTS + e, nv::SLOT, stage, s);
+                    store.loaded((b - base) * EXPERTS + e, nv::SLOT, stage, s);
                 }
                 return Ok(());
             }
@@ -557,10 +568,10 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, i) = (e0 + i * 256 / n, i * 256 % n);
                     let at = any::seats(*which, i);
-                    let to = any::parts_of(store.load_to(b * EXPERTS + e), kind, *which);
+                    let to = any::parts_of(store.load_to((b - base) * EXPERTS + e), kind, *which);
                     unsafe { if any::expert_own(t.ty) == ty { kq::put(t.ty, ty, x, to, i / 256, |j| at[j]) } else { kq::store(ty, &kq::round(ty, numbers(t, x)[..].try_into().unwrap()), to, i / 256, |j| at[j]) } };
                 }
-                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, any::used(kind), stage, s); }
+                for e in *e0..*e1 { store.loaded((b - base) * EXPERTS + e, any::used(kind), stage, s); }
                 return Ok(());
             }
             if four {
@@ -568,13 +579,13 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 let ty = if *which < 2 { kq::KINDS[kind].0 } else { kq::KINDS[kind].1 };
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, i) = (e0 + i * 256 / n, i * 256 % n);
-                    let more = store.apart.get(*b).map_or(std::ptr::null_mut(), |&(p, each)| p.wrapping_add(e * each));
-                    let to = kq::parts_of(store.load_to(b * EXPERTS + e), more, kind, *which == 2);
+                    let more = store.apart.get(*b - base).map_or(std::ptr::null_mut(), |&(p, each)| p.wrapping_add(e * each));
+                    let to = kq::parts_of(store.load_to((b - base) * EXPERTS + e), more, kind, *which == 2);
                     // a draft head with experts in other formats: rounded, its guesses are all checked
                     let block = if t.ty == ty { kq::read(ty, x) } else { kq::round(ty, numbers(t, x)[..].try_into().unwrap()) };
                     unsafe { kq::store(ty, &block, to, kq::pair(*which, i), |j| kq::seat(*which, i + j * 32)) };
                 }
-                for e in *e0..*e1 { store.loaded(b * EXPERTS + e, kq::used(kinds[*b] as usize), stage, s); }
+                for e in *e0..*e1 { store.loaded((b - base) * EXPERTS + e, kq::used(kinds[*b] as usize), stage, s); }
                 return Ok(());
             }
             let own;
@@ -582,7 +593,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let nb = if *which < 2 { H / 32 } else { M / 32 };
             for e in *e0..*e1 {
                 let src = &d[(e - e0) * n / 32 * 34..];
-                let dst = store.load_to(b * EXPERTS + e);
+                let dst = store.load_to((b - base) * EXPERTS + e);
                 let (w, scl) = if *which < 2 { (0, W1) } else { (W1 + S1, W1 + S1 + W2) };
                 for i in 0..n / 32 {
                     let (r, c) = (i / nb, i % nb);
@@ -592,7 +603,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                         std::ptr::copy_nonoverlapping(src.as_ptr().add(i * 34 + 2), dst.add(w + q * 32), 32);
                     }
                 }
-                store.loaded(b * EXPERTS + e, experts::SLOT, stage, s);
+                store.loaded((b - base) * EXPERTS + e, experts::SLOT, stage, s);
             }
         }
         Job::Table { name, from, rows, to } => {
@@ -679,8 +690,8 @@ impl Model {
         let t = g.tensor("per_layer_token_embd.weight")?;
         Rows::open(Place { path: g.paths[t.file].clone(), off: t.off, row: t.bytes_of(PLE_W), rows: ple_rows(t)? })
     }
-    /// `rows`: the n-gram table, if it is to stay on the SSD.
-    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>) -> Result<Model, String> {
+    /// `rows`: the n-gram table, if it is to stay on the SSD. `cut`: `--gpu both`, the first block of the second card.
+    pub fn load(g: &Gguf, draft: Option<&Gguf>, threads: usize, rows: Option<Rows>, cut: Option<usize>) -> Result<Model, String> {
         match g.meta.get("general.architecture") {
             Some(gguf::Value::Str(s)) if s == b"qwen4exp" => {}
             a => return Err(format!("not a Qwen4 file: {a:?}")),
@@ -688,12 +699,42 @@ impl Model {
         for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", KX)] {
             if g.int(&format!("qwen4exp.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("qwen4exp.{k} is not {want}, so this is not {NAME}")); }
         }
+        let cut = match cut {
+            Some(c) if c > 0 && c < BLOCKS => { if hip::gpu2().is_none() { return Err("--gpu both: splitting across two cards needs a second card of the same chip".into()); } Some(c) }
+            Some(_) => return Err(format!("--gpu both: the two cards must each take some of the {BLOCKS} layers")),
+            None => None,
+        };
+        let card2 = cut.map(|_| hip::gpu2().expect("checked above").index);
         let (four, nv, iq, ple_kind) = Self::formats(g)?;
         let (table_t, sort) = (g.tensor("per_layer_token_embd.weight")?, Self::sort(g));
         let table_rows = ple_rows(table_t)?;
         let (mixed, all) = (four && sort == Sort::Mixed, sort == Sort::Any);
         let mut l = Loader::new(g, true, (four, nv, iq), sort, false);
-        let Plan { mut blocks, mut ple, mut head_mix, head, rot } = Self::plan(&mut l, ple_kind)?;
+        l.dev = hip::gpu().index;
+        let mut l1 = None;
+        let (mut blocks, mut ple, mut head_mix, head, rot, rot1) = match cut {
+            None => { let Plan { blocks, ple, head_mix, head, rot } = Self::plan(&mut l, ple_kind)?; (blocks, ple, head_mix, head, rot, 0) }
+            Some(c) => {
+                let turn = |p: usize| (0..32).flat_map(move |i| { let a = p as f64 * 1e7f64.powf(-(i as f64) / 32.0); [a.cos() as f32, a.sin() as f32] });
+                let rots: Vec<f32> = (0..1024).flat_map(turn).chain((0..1024).flat_map(|p| turn(p * 1024))).collect();
+                let mut blocks = l.plan_blocks(0..c)?;
+                let ple = l.plan_ple(ple_kind)?;
+                let rot = l.dev(&rots);
+                let card2 = card2.expect("checked above");
+                let (blocks1, head_mix, head, rot1, l1_new) = hip::on(card2, move || -> Result<_, String> {
+                    let mut l = Loader::new(g, true, (four, nv, iq), sort, false);
+                    l.dev = card2;
+                    let blocks = l.plan_blocks(c..BLOCKS)?;
+                    let (head_mix, head) = l.plan_head()?;
+                    let turn = |p: usize| (0..32).flat_map(move |i| { let a = p as f64 * 1e7f64.powf(-(i as f64) / 32.0); [a.cos() as f32, a.sin() as f32] });
+                    let rot = l.dev(&(0..1024).flat_map(turn).chain((0..1024).flat_map(|p| turn(p * 1024))).collect::<Vec<f32>>());
+                    Ok((blocks, head_mix, head, rot, l))
+                })?;
+                blocks.extend(blocks1);
+                l1 = Some(l1_new);
+                (blocks, ple, head_mix, head, rot, rot1)
+            }
+        };
         let words = g.tensor("token_embd.weight")?;
         let raw = !all || is_float(words.ty); // as they are in the file
         for from in (0..VOCAB).step_by(4096) { let rows = 4096.min(VOCAB - from); l.jobs.push(if raw { Job::Table { name: "token_embd.weight", from, rows, to: 1 } } else { Job::Words { from, rows } }); }
@@ -706,116 +747,90 @@ impl Model {
         let table = if rows.is_some() { crate::rows::CACHE } else { table };
         mem::told(if rows.is_some() { n } else { n + table }, 0, t);
         let (scales, main) = l.run(threads, embed, grams)?;
-        let mut later = [main, vec![]];
-        let fix = |m: &mut Mat| if m.half() { m.scale = scales[m.scale as usize]; };
+        let (scales1, main1) = match l1.as_mut() { Some(l1) => l1.run(threads, std::ptr::null_mut(), std::ptr::null_mut())?, None => (scales.clone(), vec![]) };
+        let split = cut.unwrap_or(BLOCKS);
+        let mut later = [main.into_iter().chain(main1).collect(), vec![]];
+        let fix = |m: &mut Mat, scales: &[f32]| if m.half() { m.scale = scales[m.scale as usize]; };
         let mut vram = l.v.total;
+        let mut vram1 = l1.as_ref().map_or(0, |l1| l1.v.total);
         let mut kinds = std::mem::take(&mut l.kinds);
-        let draft = match draft { None => None, Some(g) => { let (d, n, jobs) = Draft::load(g, threads, (four, nv, iq), sort, &mut kinds)?; vram += n; later[1] = jobs; Some(d) } };
-        for b in &mut blocks {
-            for m in [&mut b.amix.down, &mut b.amix.up, &mut b.fmix.down, &mut b.fmix.up, &mut b.moe.router, &mut b.moe.s1, &mut b.moe.s2] { fix(m); }
-            match &mut b.mixer { Mixer::Gdn(g) => { fix(&mut g.proj); fix(&mut g.ba); g.rest.iter_mut().for_each(fix); fix(&mut g.out); } Mixer::Attn(a) => { fix(&mut a.proj); fix(&mut a.idx); a.rest.iter_mut().for_each(fix); fix(&mut a.out); } }
+        kinds.extend(l1.as_mut().map_or(vec![], |l1| std::mem::take(&mut l1.kinds)));
+        let draft = match draft { None => None, Some(g) => { let (d, n, jobs) = match card2 { None => Draft::load(g, threads, (four, nv, iq), sort, &mut kinds, l.dev)?, Some(card2) => hip::on(card2, || Draft::load(g, threads, (four, nv, iq), sort, &mut kinds, card2))? }; if cut.is_some() { vram1 += n; } else { vram += n; } later[1] = jobs; Some(d) } };
+        for b in blocks[..split].iter_mut() {
+            for m in [&mut b.amix.down, &mut b.amix.up, &mut b.fmix.down, &mut b.fmix.up, &mut b.moe.router, &mut b.moe.s1, &mut b.moe.s2] { fix(m, &scales); }
+            match &mut b.mixer { Mixer::Gdn(g) => { fix(&mut g.proj, &scales); fix(&mut g.ba, &scales); g.rest.iter_mut().for_each(|m| fix(m, &scales)); fix(&mut g.out, &scales); } Mixer::Attn(a) => { fix(&mut a.proj, &scales); fix(&mut a.idx, &scales); a.rest.iter_mut().for_each(|m| fix(m, &scales)); fix(&mut a.out, &scales); } }
         }
-        fix(&mut ple.kv);
-        fix(&mut ple.rest);
-        fix(&mut head_mix.down);
-        fix(&mut head_mix.up);
+        for b in blocks[split..].iter_mut() {
+            for m in [&mut b.amix.down, &mut b.amix.up, &mut b.fmix.down, &mut b.fmix.up, &mut b.moe.router, &mut b.moe.s1, &mut b.moe.s2] { fix(m, &scales1); }
+            match &mut b.mixer { Mixer::Gdn(g) => { fix(&mut g.proj, &scales1); fix(&mut g.ba, &scales1); g.rest.iter_mut().for_each(|m| fix(m, &scales1)); fix(&mut g.out, &scales1); } Mixer::Attn(a) => { fix(&mut a.proj, &scales1); fix(&mut a.idx, &scales1); a.rest.iter_mut().for_each(|m| fix(m, &scales1)); fix(&mut a.out, &scales1); } }
+        }
+        fix(&mut ple.kv, &scales);
+        fix(&mut ple.rest, &scales);
+        fix(&mut head_mix.down, &scales1);
+        fix(&mut head_mix.up, &scales1);
         ple.table = grams_dev;
         let apart: usize = if mixed { kinds.iter().map(|&k| EXPERTS * kq::apart(k as usize)).sum() } else { 0 };
         let classes = if all { Sizes::of(&kinds.iter().map(|&k| any::used(k as usize)).collect::<Vec<_>>()) } else if NEXT { Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>()) } else { (vec![0; BLOCKS + 1], Sizes::one(slot(four, sort, nv, iq))) };
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-6 };
-        Ok(Model { blocks, ple, head_mix, head, rot, store: Store::none(), classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, draft, rows })
+        Ok(Model { blocks, ple, head_mix, head, rot, rot1, store: Store::none(), store1: cut.map(|_| Store::none()), cut, classes, names: vec![], source: None, later, host: n + table + apart, four, s: l.s, s1: l1.as_ref().map(|l1| l1.s), sort, nv, iq, kinds, embed_dev, eps, ctx: (g.int("qwen4exp.context_length").unwrap_or(1 << 20) as usize).min(1 << 20), vram, vram1, draft, rows })
     }
     /// Where everything goes that is not an expert or a table, and what has to be read for it. Fails if the kernels of `l` cannot take
     /// what the file has.
     fn plan(l: &mut Loader, ple_kind: PleKind) -> Result<Plan, String> {
-        let (g, four, nv, iq, sort) = (l.g, l.four, l.nv, l.iq, l.sort);
-        let (mixed, all) = (four && sort == Sort::Mixed, sort == Sort::Any);
-        let mut blocks = vec![];
-        for b in 0..BLOCKS {
-            let n = |s: &str| format!("blk.{b}.{s}.weight");
-            let amix = l.mix(&n("hc_attn_norm"), &n("hc_attn_down_inject"), &n("hc_attn_up"), true)?;
-            let mixer = if b % 4 == 3 {
-                let (main, idx) = ([(n("attn_q"), AH * 512), (n("attn_k"), 512), (n("attn_v"), 512)], [(n("indexer.q_proj"), 512), (n("indexer.k_proj"), 128)]);
-                // with experts in i-quants: the queries as the file has them (a K format or IQ4_XS), all other rows together (bf16)
-                let [proj, idx, rest @ ..] = if all { l.several(&[&main[..], &idx[..]].concat(), H)? } else { let (proj, idx) = if iq { (l.dense(&main[..1], H)?, l.dense(&[&main[1..], &idx[..]].concat(), H)?) } else if four || nv { (l.stack(&main, H)?, l.dense(&idx, H)?) } else { (l.dense(&[&main[..], &idx[..]].concat(), H)?, Mat::default()) }; [proj, idx, Mat::default(), Mat::default(), Mat::default()] };
-                Mixer::Attn(Attn {
-                    layer: b / 4, proj, idx, rest, out: l.out(&n("attn_output"), AH * 256)?,
-                    nq: l.floats(&n("attn_q_norm"), 256)?, nk: l.floats(&n("attn_k_norm"), 256)?, niq: l.floats(&n("indexer.q_norm"), 128)?, nik: l.floats(&n("indexer.k_norm"), 128)?,
-                })
-            } else {
-                let (main, ba) = ((n("attn_qkv_gate"), GCONV + HV * 128), n("ssm_beta_alpha"));
-                // files made from the original weights have the four parts apart, beta and alpha as bf16
-                let apart = g.tensor(&main.0).is_err();
-                let [proj, ba, rest @ ..] = if all {
-                    let first = if apart { vec![(n("attn_qkv"), GCONV), (n("attn_gate"), HV * 128)] } else { vec![main] };
-                    let last = if g.tensor(&ba).is_err() { vec![(n("ssm_beta"), HV), (n("ssm_alpha"), HV)] } else { vec![(ba, 2 * HV)] };
-                    l.several(&[first, last].concat(), H)?
-                } else { let (proj, ba) = if apart { (l.dense(&[(n("attn_qkv"), GCONV), (n("attn_gate"), HV * 128)], H)?, l.half(&[(n("ssm_beta"), HV, Order::Plain), (n("ssm_alpha"), HV, Order::Plain)], H)?) }
-                    else if four && l.eight(g.tensor(&ba)?) { (l.stack(&[main, (ba, 2 * HV)], H)?, Mat::default()) } else { (l.dense(&[main], H)?, if l.eight(g.tensor(&ba)?) { l.q8(&ba, H, 2 * HV, 2 * HV, Order::Plain)? } else { l.half(&[(ba, 2 * HV, Order::Plain)], H)? }) }; [proj, ba, Mat::default(), Mat::default()] };
-                Mixer::Gdn(Gdn {
-                    proj, ba, rest, out: l.out(&n("ssm_out"), HV * 128)?,
-                    conv: l.floats(&n("ssm_conv1d"), 4 * GCONV)?, a: l.floats(&format!("blk.{b}.ssm_a"), HV)?, dt: l.floats(&format!("blk.{b}.ssm_dt.bias"), HV)?, norm: l.floats(&n("ssm_norm"), 128)?,
-                })
-            };
-            let fmix = l.mix(&n("hc_ffn_norm"), &n("hc_ffn_down_inject"), &n("hc_ffn_up"), true)?;
-            let moe = l.moe(b)?;
-            l.experts(b)?;
-            blocks.push(Block { amix, mixer, fmix, moe });
-        }
-        let n = |s: &str| format!("blk.1.{s}.weight");
-        let both = [(n("ple_key"), WIDE), (n("ple_value"), H)];
-        let [kv, rest] = if all { l.several(&both, H)? } else { [l.dense(&both, H)?, Mat::default()] };
-        let mut ple = Ple {
-            kv, rest, nk: l.floats(&n("ple_norm_key"), WIDE)?, nq: l.floats(&n("ple_norm_query"), WIDE)?, nc: l.floats(&n("ple_norm_conv"), WIDE)?,
-            conv: l.floats(&n("ple_conv1d"), 4 * WIDE)?, table: 0, scale: 0.0, kind: ple_kind,
-        };
-        if all { ple.scale = f32::from_bits(g.tensor("per_layer_token_embd.weight")?.ty); }
-        if nv && ple_kind == PleKind::Native && !l.v.dry { ple.scale = *g.floats("per_layer_token_embd.scale")?.first().ok_or("per_layer_token_embd.scale is empty")?; }
-        let head_mix = l.mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false)?;
-        let head = if g.tensor("output.weight")?.ty == gguf::Q6_K && g.tensor("output.weight")?.dims == [H, VOCAB] {
-            let w = l.v.get(kq::size(gguf::Q6_K, H * VOCAB));
-            for from in (0..VOCAB).step_by(4096) { l.jobs.push(Job::Head { name: "output.weight", from, rows: 4096.min(VOCAB - from), to: w }); }
-            Mat { w, s: 0, k: H, n: VOCAB, scale: 1.0, k6: true, kq: 0 }
-        } else if all { let [head] = l.several(&[("output.weight".into(), VOCAB)], H)?; head } else { l.q8("output.weight", H, VOCAB, VOCAB, Order::Plain)? };
+        let blocks = l.plan_blocks(0..BLOCKS)?;
+        let ple = l.plan_ple(ple_kind)?;
+        let (head_mix, head) = l.plan_head()?;
         let turn = |p: usize| (0..32).flat_map(move |i| { let a = p as f64 * 1e7f64.powf(-(i as f64) / 32.0); [a.cos() as f32, a.sin() as f32] });
         let rot: Vec<f32> = (0..1024).flat_map(turn).chain((0..1024).flat_map(|p| turn(p * 1024))).collect();
         let rot = l.dev(&rot);
-        let small = four && !mixed && !NEXT; // words in 4 bits
-        let t = g.tensor("token_embd.weight")?;
-        let ty = if all && (any::ALL.contains(&t.ty) || matches!(t.ty, gguf::BF16 | gguf::F16)) { t.ty } else if iq { gguf::BF16 } else if small { gguf::IQ4_NL } else { gguf::Q8_0 };
-        if t.ty != ty || t.dims != [H, VOCAB] { return Err(format!("token_embd.weight: expected type {ty}, {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims)); }
+        check_words(l.g, l.four, l.sort, l.iq)?;
         Ok(Plan { blocks, ple, head_mix, head, rot })
     }
-    /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
-    /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, (sizes, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    /// Loads the experts of one pool into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
+    /// Those in `skip` stay on the SSD. `sizes`, `direct` and `skip` are by this pool's experts.
+    /// `--gpu both`: pool 0 is the first card's layers, pool 1 the second card's and the draft head's; one card has only pool 0, and then
+    /// `load_experts` is the way in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_pool(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, pool: usize, (sizes, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+        let (base, end) = match (self.cut, pool) {
+            (None, 0) => (0, self.kinds.len()),
+            (Some(c), 0) => (0, c),
+            (Some(c), 1) => (c, self.kinds.len()),
+            _ => return Err(format!("--gpu both: pool {pool} is not on this model")),
+        };
+        let dev = if pool == 1 { hip::gpu2().ok_or("--gpu both: the second card is gone")?.index } else { hip::gpu().index };
         let (t, all) = (std::time::Instant::now(), direct.len());
-        let class = if self.paged() { (0..all).map(|e| self.class(e)).collect() } else { vec![] };
+        let class = if self.paged() { (0..all).map(|e| self.class(base * EXPERTS + e)).collect() } else { vec![] };
         let group = if self.paged() { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
-        self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
-        mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
+        if pool == 1 { self.store1 = Some(Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?); } else { self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?; }
+        { let store = self.store_of(pool); mem::told(store.sizes.at(store.locked), store.places - store.locked, t); }
         if self.mixed() {
-            for &k in &self.kinds { let each = kq::apart(k as usize); self.store.apart.push((if each > 0 { mem::big_host(each * EXPERTS)? } else { std::ptr::null_mut() }, each)); }
+            for i in base..end { let each = kq::apart(self.kinds[i] as usize); self.store_mut(pool).apart.push((if each > 0 { mem::big_host(each * EXPERTS)? } else { std::ptr::null_mut() }, each)); }
         }
-        let [mut main, more] = std::mem::take(&mut self.later);
-        if self.store.on_ssd {
+        let mut later = std::mem::take(&mut self.later);
+        let (mut main, rest) = std::mem::take(&mut later[0]).into_iter().partition(|j| matches!(j, Job::Experts { b, .. } if base <= *b && *b < end));
+        later[0] = rest;
+        let draft_jobs = if pool == 1 || self.cut.is_none() { std::mem::take(&mut later[1]) } else { vec![] };
+        self.later = later;
+        if self.store_of(pool).on_ssd {
             self.source = Some(g.twin()?);
-            self.names = vec![String::new(); MOE * 3];
+            if self.names.is_empty() { self.names = vec![String::new(); MOE * 3]; }
             for j in &main { if let Job::Experts { name, b, which, .. } = j { self.names[b * 3 + which] = name.clone(); } }
         }
         // in small portions if RAM is short, and only what does not stay on the SSD
         if places < all {
-            let n = if self.store.on_ssd { 1 } else { self.store.sizes.at_once(threads) };
+            let n = if self.store_of(pool).on_ssd { 1 } else { self.store_of(pool).sizes.at_once(threads) };
             main = main.into_iter().flat_map(|j| match j {
-                Job::Experts { name, b, e0, e1, which } => (e0..e1).step_by(n).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { name: name.clone(), b, e0: e, e1: (e + n).min(e1), which }).collect(),
+                Job::Experts { name, b, e0, e1, which } => (e0..e1).step_by(n).filter(|e| !skip[(b - base) * EXPERTS + e]).map(|e| Job::Experts { name: name.clone(), b, e0: e, e1: (e + n).min(e1), which }).collect(),
                 j => vec![j],
             }).collect();
         }
-        for (g, jobs) in [(Some(g), main), (draft, more)] {
-            if let Some(g) = g { run_all(g, jobs, threads, &self.store, [std::ptr::null_mut(); 2], 0, (self.four, self.nv, self.iq), &self.kinds, places < all)?; }
+        for (g, jobs) in [(Some(g), main), (draft, draft_jobs)] {
+            if let Some(g) = g { run_all(g, jobs, threads, self.store_of(pool), [std::ptr::null_mut(); 2], 0, (self.four, self.nv, self.iq), &self.kinds, places < all, dev, base)?; }
         }
-        // Of an expert that stays on the SSD, what lies apart is needed all the same: it is read once, into a spare place.
-        let miss: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| skip[e] && self.store.apart.get(e / EXPERTS).is_some_and(|a| a.1 > 0)).collect();
+        // Of an expert that stays on the SSD, what lies apart is needed all the same: it is read once, into a spare place. Only the
+        // model's layers are looked at: the draft head's experts never stay on the SSD.
+        let miss: Vec<usize> = (0..(BLOCKS - base) * EXPERTS).filter(|&e| skip[e] && self.store_of(pool).apart.get(e / EXPERTS).is_some_and(|a| a.1 > 0)).collect();
         if !miss.is_empty() {
             let (next, err) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(None));
             let me = &*self;
@@ -824,9 +839,9 @@ impl Model {
                     let work = || -> Result<(), String> {
                         let (g, mut buf) = (me.source.as_ref().unwrap().twin()?, Aligned::new());
                         while let Some(&e) = miss.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                            me.store.begin(e, me.store.take(0).ok_or("no spare place in RAM")?.0, 3);
-                            for which in 0..3 { me.load_part(&g, e, which, &mut buf, &Stream::nowhere())?; }
-                            me.store.release(e);
+                            me.store_of(pool).begin(e, me.store_of(pool).take(0).ok_or("no spare place in RAM")?.0, 3);
+                            for which in 0..3 { me.load_part(&g, base * EXPERTS + e, which, &mut buf, &Stream::nowhere())?; }
+                            me.store_of(pool).release(e);
                         }
                         Ok(())
                     };
@@ -836,26 +851,46 @@ impl Model {
             if let Some(e) = err.into_inner().unwrap() { return Err(e); }
         }
         // what lies apart goes to VRAM, behind the shared expert's second matrix
-        let s = self.s;
-        let moes = self.blocks.iter().map(|b| &b.moe).chain(self.draft.iter().map(|d| &d.moe));
-        for (q, &(p, each)) in moes.zip(&self.store.apart) { if each > 0 { s.copy_h2d(q.s2.w + (H * M / 32 * 34) as Ptr, p, each * EXPERTS); s.sync(); } }
+        let s = if pool == 1 { self.s1.expect("--gpu both: the second card has no stream") } else { self.s };
+        let last = if pool == 0 && self.cut.is_some() { end } else { BLOCKS };
+        let extra: Box<dyn Iterator<Item = &Moe>> = if pool == 1 || self.cut.is_none() { Box::new(self.draft.iter().map(|d| &d.moe)) } else { Box::new(std::iter::empty()) };
+        let moes = self.blocks[base..last].iter().map(|b| &b.moe).chain(extra);
+        for (q, &(p, each)) in moes.zip(self.store_of(pool).apart.iter()) { if each > 0 { s.copy_h2d(q.s2.w + (H * M / 32 * 34) as Ptr, p, each * EXPERTS); s.sync(); } }
         Ok(())
+    }
+    /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
+    /// Those in `skip` stay on the SSD.
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, (sizes, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+        if self.cut.is_some() { return Err("--gpu both: a split model loads each card's experts by itself, see load_pool".into()); }
+        self.load_pool(g, draft, threads, 0, (sizes, places), direct, skip)
     }
     /// Loads part `which` of expert `id` into its place in RAM, by itself.
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
-        let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which };
-        run(g, &j, buf, std::ptr::null_mut(), s, &self.store, [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds)
+        let (pool, e) = self.seat_of(id);
+        let base = match pool { 1 => self.cut.expect("seat 1 without a cut"), _ => 0 };
+        let j = Job::Experts { name: self.names[id / EXPERTS * 3 + which].clone(), b: id / EXPERTS, e0: e, e1: e + 1, which };
+        run(g, &j, buf, std::ptr::null_mut(), s, self.store_of(pool), [0; 3], &Mutex::new(vec![]), (self.four, self.nv, self.iq), &self.kinds, base)
     }
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
 }
+/// The word table's format, as the kernels of `four`, `iq` and the file expect it.
+fn check_words(g: &Gguf, four: bool, sort: Sort, iq: bool) -> Result<(), String> {
+    let (mixed, all) = (four && sort == Sort::Mixed, sort == Sort::Any);
+    let small = four && !mixed && !NEXT; // words in 4 bits
+    let t = g.tensor("token_embd.weight")?;
+    let ty = if all && (any::ALL.contains(&t.ty) || matches!(t.ty, gguf::BF16 | gguf::F16)) { t.ty } else if iq { gguf::BF16 } else if small { gguf::IQ4_NL } else { gguf::Q8_0 };
+    if t.ty != ty || t.dims != [H, VOCAB] { return Err(format!("token_embd.weight: expected type {ty}, {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims)); }
+    Ok(())
+}
 /// What `Model::plan` found a place for.
 struct Plan { blocks: Vec<Block>, ple: Ple, head_mix: Mix, head: Mat, rot: Ptr }
 impl Draft {
-    fn load(g: &Gguf, threads: usize, (four, nv, iq): (bool, bool, bool), sort: Sort, kinds: &mut Vec<u16>) -> Result<(Draft, usize, Vec<Job>), String> {
+    fn load(g: &Gguf, threads: usize, (four, nv, iq): (bool, bool, bool), sort: Sort, kinds: &mut Vec<u16>, dev: i32) -> Result<(Draft, usize, Vec<Job>), String> {
         let b = BLOCKS;
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         let mut l = Loader::new(g, false, (four, nv, iq), sort, false);
+        l.dev = dev;
         l.kinds = std::mem::take(kinds);
         let mut d = Draft {
             ne: l.floats(&n("nextn.enorm"), H)?, nh: l.floats(&n("nextn.hnorm"), WIDE)?, join: l.stack(&[(n("nextn.eh_proj"), H)], 2 * H)?,
@@ -873,6 +908,69 @@ impl Draft {
     }
 }
 impl Loader<'_> {
+    /// The blocks `range` of them, and what has to be read for them. `--gpu both`: one card plans half the layers.
+    fn plan_blocks(&mut self, range: std::ops::Range<usize>) -> Result<Vec<Block>, String> {
+        let (g, four, nv, iq, sort) = (self.g, self.four, self.nv, self.iq, self.sort);
+        let all = sort == Sort::Any;
+        let mut blocks = vec![];
+        for b in range {
+            let n = |s: &str| format!("blk.{b}.{s}.weight");
+            let amix = self.mix(&n("hc_attn_norm"), &n("hc_attn_down_inject"), &n("hc_attn_up"), true)?;
+            let mixer = if b % 4 == 3 {
+                let (main, idx) = ([(n("attn_q"), AH * 512), (n("attn_k"), 512), (n("attn_v"), 512)], [(n("indexer.q_proj"), 512), (n("indexer.k_proj"), 128)]);
+                // with experts in i-quants: the queries as the file has them (a K format or IQ4_XS), all other rows together (bf16)
+                let [proj, idx, rest @ ..] = if all { self.several(&[&main[..], &idx[..]].concat(), H)? } else { let (proj, idx) = if iq { (self.dense(&main[..1], H)?, self.dense(&[&main[1..], &idx[..]].concat(), H)?) } else if four || nv { (self.stack(&main, H)?, self.dense(&idx, H)?) } else { (self.dense(&[&main[..], &idx[..]].concat(), H)?, Mat::default()) }; [proj, idx, Mat::default(), Mat::default(), Mat::default()] };
+                Mixer::Attn(Attn {
+                    layer: b / 4, proj, idx, rest, out: self.out(&n("attn_output"), AH * 256)?,
+                    nq: self.floats(&n("attn_q_norm"), 256)?, nk: self.floats(&n("attn_k_norm"), 256)?, niq: self.floats(&n("indexer.q_norm"), 128)?, nik: self.floats(&n("indexer.k_norm"), 128)?,
+                })
+            } else {
+                let (main, ba) = ((n("attn_qkv_gate"), GCONV + HV * 128), n("ssm_beta_alpha"));
+                // files made from the original weights have the four parts apart, beta and alpha as bf16
+                let apart = g.tensor(&main.0).is_err();
+                let [proj, ba, rest @ ..] = if all {
+                    let first = if apart { vec![(n("attn_qkv"), GCONV), (n("attn_gate"), HV * 128)] } else { vec![main] };
+                    let last = if g.tensor(&ba).is_err() { vec![(n("ssm_beta"), HV), (n("ssm_alpha"), HV)] } else { vec![(ba, 2 * HV)] };
+                    self.several(&[first, last].concat(), H)?
+                } else { let (proj, ba) = if apart { (self.dense(&[(n("attn_qkv"), GCONV), (n("attn_gate"), HV * 128)], H)?, self.half(&[(n("ssm_beta"), HV, Order::Plain), (n("ssm_alpha"), HV, Order::Plain)], H)?) }
+                    else if four && self.eight(g.tensor(&ba)?) { (self.stack(&[main, (ba, 2 * HV)], H)?, Mat::default()) } else { (self.dense(&[main], H)?, if self.eight(g.tensor(&ba)?) { self.q8(&ba, H, 2 * HV, 2 * HV, Order::Plain)? } else { self.half(&[(ba, 2 * HV, Order::Plain)], H)? }) }; [proj, ba, Mat::default(), Mat::default()] };
+                Mixer::Gdn(Gdn {
+                    proj, ba, rest, out: self.out(&n("ssm_out"), HV * 128)?,
+                    conv: self.floats(&n("ssm_conv1d"), 4 * GCONV)?, a: self.floats(&format!("blk.{b}.ssm_a"), HV)?, dt: self.floats(&format!("blk.{b}.ssm_dt.bias"), HV)?, norm: self.floats(&n("ssm_norm"), 128)?,
+                })
+            };
+            let fmix = self.mix(&n("hc_ffn_norm"), &n("hc_ffn_down_inject"), &n("hc_ffn_up"), true)?;
+            let moe = self.moe(b)?;
+            self.experts(b)?;
+            blocks.push(Block { amix, mixer, fmix, moe });
+        }
+        Ok(blocks)
+    }
+    /// What stands before the first token: the rows that pick from the n-gram table.
+    fn plan_ple(&mut self, ple_kind: PleKind) -> Result<Ple, String> {
+        let (g, nv, all) = (self.g, self.nv, self.sort == Sort::Any);
+        let n = |s: &str| format!("blk.1.{s}.weight");
+        let both = [(n("ple_key"), WIDE), (n("ple_value"), H)];
+        let [kv, rest] = if all { self.several(&both, H)? } else { [self.dense(&both, H)?, Mat::default()] };
+        let mut ple = Ple {
+            kv, rest, nk: self.floats(&n("ple_norm_key"), WIDE)?, nq: self.floats(&n("ple_norm_query"), WIDE)?, nc: self.floats(&n("ple_norm_conv"), WIDE)?,
+            conv: self.floats(&n("ple_conv1d"), 4 * WIDE)?, table: 0, scale: 0.0, kind: ple_kind,
+        };
+        if all { ple.scale = f32::from_bits(g.tensor("per_layer_token_embd.weight")?.ty); }
+        if nv && ple_kind == PleKind::Native && !self.v.dry { ple.scale = *g.floats("per_layer_token_embd.scale")?.first().ok_or("per_layer_token_embd.scale is empty")?; }
+        Ok(ple)
+    }
+    /// The last part: what turns the model's four streams into words.
+    fn plan_head(&mut self) -> Result<(Mix, Mat), String> {
+        let (g, all) = (self.g, self.sort == Sort::Any);
+        let head_mix = self.mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false)?;
+        let head = if g.tensor("output.weight")?.ty == gguf::Q6_K && g.tensor("output.weight")?.dims == [H, VOCAB] {
+            let w = self.v.get(kq::size(gguf::Q6_K, H * VOCAB));
+            for from in (0..VOCAB).step_by(4096) { self.jobs.push(Job::Head { name: "output.weight", from, rows: 4096.min(VOCAB - from), to: w }); }
+            Mat { w, s: 0, k: H, n: VOCAB, scale: 1.0, k6: true, kq: 0 }
+        } else if all { let [head] = self.several(&[("output.weight".into(), VOCAB)], H)?; head } else { self.q8("output.weight", H, VOCAB, VOCAB, Order::Plain)? };
+        Ok((head_mix, head))
+    }
     fn moe(&mut self, b: usize) -> Result<Moe, String> {
         let n = |s: &str| format!("blk.{b}.{s}.weight");
         let kind = if self.four || self.iq { self.kind(b)? } else { 0 };

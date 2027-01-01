@@ -63,6 +63,9 @@ hip_api! {
     hipEventSynchronize: fn(H);
     hipMemcpyAsync: fn(H, H, usize, i32, H);
     hipMemsetAsync: fn(H, i32, usize, H);
+    hipDeviceCanAccessPeer: fn(*mut i32, i32, i32);
+    hipDeviceEnablePeerAccess: fn(i32, u32);
+    hipMemcpyPeerAsync: fn(H, i32, H, i32, usize, H);
     hipModuleLoadData: fn(*mut H, *const c_void);
     hipModuleGetFunction: fn(*mut H, H, *const c_char);
     hipModuleLaunchKernel: fn(H, u32, u32, u32, u32, u32, u32, u32, H, *mut *mut c_void, *mut *mut c_void);
@@ -73,6 +76,26 @@ unsafe fn sym(m: H, name: &str) -> Result<H, String> {
     #[cfg(windows)] { let p = GetProcAddress(m, c.as_ptr()); if p.is_null() { return Err(format!("amdhip64_7.dll has no {name}")); } return Ok(p); }
     #[cfg(not(windows))] { let p = dlsym(m, c.as_ptr()); if p.is_null() { return Err(format!("libamdhip64.so has no {name}")); } return Ok(p); }
 }
+
+/// A symbol an older runtime may not have: None instead of an error.
+unsafe fn sym_opt(m: H, name: &str) -> Option<H> {
+    let c = CString::new(name).unwrap();
+    #[cfg(windows)] { let p = GetProcAddress(m, c.as_ptr()); return (!p.is_null()).then_some(p); }
+    #[cfg(not(windows))] { let p = dlsym(m, c.as_ptr()); (!p.is_null()).then_some(p) }
+}
+/// The stream memops, which let one card's stream wait for a word another card's stream wrote: the way the two cards of a
+/// `--gpu both` pair cross without peer access. ROCm has had them since 4.4; a runtime without them falls back to a host wait.
+struct MemOps { write64: unsafe extern "C" fn(H, *mut c_void, u64, u32) -> i32, wait64: unsafe extern "C" fn(H, *mut c_void, u64, u32, u64) -> i32 }
+static MEMOPS: OnceLock<Option<MemOps>> = OnceLock::new();
+fn load_memops(m: H) -> Option<MemOps> {
+    let (w, t) = (unsafe { sym_opt(m, "hipStreamWriteValue64") }?, unsafe { sym_opt(m, "hipStreamWaitValue64") }?);
+    Some(MemOps {
+        write64: unsafe { std::mem::transmute::<H, unsafe extern "C" fn(H, *mut c_void, u64, u32) -> i32>(w) },
+        wait64: unsafe { std::mem::transmute::<H, unsafe extern "C" fn(H, *mut c_void, u64, u32, u64) -> i32>(t) },
+    })
+}
+/// Whether the runtime has the stream memops.
+pub fn memops() -> bool { MEMOPS.get().is_some_and(|m| m.is_some()) }
 
 static API: OnceLock<Api> = OnceLock::new();
 fn api() -> &'static Api { API.get().expect("hip::init was not called") }
@@ -157,10 +180,17 @@ type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
-pub struct Gpu { index: i32, siblings: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
+#[derive(Clone)]
+pub struct Gpu { pub index: i32, siblings: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
 static GPU: OnceLock<Gpu> = OnceLock::new();
 /// The graphics card in use.
 pub fn gpu() -> &'static Gpu { GPU.get().expect("hip::init was not called") }
+static GPU2: OnceLock<Gpu> = OnceLock::new();
+/// The second card of a `--gpu both` pair, if there is one.
+pub fn gpu2() -> Option<&'static Gpu> { GPU2.get() }
+static PEER: OnceLock<bool> = OnceLock::new();
+/// Whether the two cards of a pair can read and write each other's memory directly (PCIe peer access).
+pub fn peer() -> bool { PEER.get().copied().unwrap_or(false) }
 /// The card's PCI address, such as "0000:07:00.0"; empty if the runtime does not say.
 fn pci_of(index: i32) -> String {
     let mut s = [0u8; 32];
@@ -234,6 +264,17 @@ fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> R
     }
 }
 
+/// The pair for `--gpu both`: the wanted (or largest) card, and the first other built card with the very same chip. The kernels are
+/// compiled per chip, so the same module bytes load into both; a mismatched pair refuses.
+fn choose_pair(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> Result<(Gpu, Gpu), String> {
+    let first = choose(want, all.clone(), &built)?;
+    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB)", g.index, g.name, g.name, g.total as f64 / (1u64 << 30) as f64)).collect::<String>();
+    let second = all.into_iter()
+        .find(|g| g.index != first.index && !g.integrated && built(&g.chip) && g.chip == first.chip)
+        .ok_or_else(|| format!("--gpu both needs two cards of the same chip: {} ({}) has no {} card beside it to pair with. Found:{}", first.name, first.index, first.chip, if list.is_empty() { " none" } else { &list }))?;
+    Ok((first, second))
+}
+
 /// Whether the cards that Pyroclast can use are all RDNA 2. The numbers are Linux's gfx_target_version: 100300 for gfx1030, 0 for a processor.
 /// Older graphics do not count: Pyroclast never takes them, and many Ryzens have some inside (90012).
 #[cfg(any(test, not(windows)))]
@@ -253,7 +294,11 @@ pub fn one_queue() -> bool { static ONE: OnceLock<bool> = OnceLock::new(); *ONE.
 #[test] fn finds_rdna2_alone() {
     for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[90012, 100301], true), (&[90012, 110000], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
 }
-pub fn init(want: Option<usize>) -> Result<(), String> {
+/// What --gpu asked for: a card by number, the largest supported one, or both identical cards as one engine.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Want { Auto, Num(usize), Both }
+
+pub fn init(want: Want) -> Result<(), String> {
     if API.get().is_some() { return Ok(()); }
     #[cfg(not(windows))] settle_queues();
     #[cfg(windows)]
@@ -287,8 +332,31 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
     unsafe {
         let a = Api::load(m)?;
         let _ = API.set(a);
+        let _ = MEMOPS.set(load_memops(m));
         try_ck((api().hipInit)(0), "hipInit").map_err(|e| e + &no_card())?;
-        let _ = GPU.set(choose(want, Gpu::all(), |chip| CODES.iter().any(|c| c.0 == chip))?);
+        let built = |chip: &str| CODES.iter().any(|c| c.0 == chip);
+        let all = Gpu::all();
+        match want {
+            Want::Both => {
+                let (g0, g1) = choose_pair(None, all.clone(), &built)?;
+                let _ = GPU.set(g0.clone());
+                let _ = GPU2.set(g1.clone());
+                // peer access, both ways; without it the cards still cross, through system RAM
+                let mut yes = 0;
+                let mut yes2 = 0;
+                let mut on = (api().hipDeviceCanAccessPeer)(&mut yes, g0.index, g1.index) == 0 && yes != 0
+                    && (api().hipDeviceCanAccessPeer)(&mut yes2, g1.index, g0.index) == 0 && yes2 != 0;
+                if on {
+                    on = (api().hipSetDevice)(g0.index) == 0 && (api().hipDeviceEnablePeerAccess)(g1.index, 0) == 0
+                        && (api().hipSetDevice)(g1.index) == 0 && (api().hipDeviceEnablePeerAccess)(g0.index, 0) == 0;
+                }
+                let _ = PEER.set(on);
+            }
+            _ => {
+                let w = match want { Want::Num(n) => Some(n), _ => None };
+                let _ = GPU.set(choose(w, all, built)?);
+            }
+        }
         #[cfg(not(windows))]
         if gpu().chip.starts_with("gfx103") && std::env::var_os("GPU_MAX_HW_QUEUES").is_none() { eprintln!("  RDNA 2 on Linux: if a prompt hangs, set the environment variable GPU_MAX_HW_QUEUES to 1 and start again"); }
         try_ck((api().hipSetDevice)(gpu().index), "hipSetDevice")?;
@@ -307,6 +375,12 @@ fn copies(asked: Option<&str>) -> bool { !matches!(asked.map(str::trim), Some("o
 
 /// Every thread that calls HIP binds the device once.
 pub fn bind_thread() { ck(unsafe { (api().hipSetDevice)(gpu().index) }, "hipSetDevice"); }
+
+/// Binds this thread to the card with that number: the second card of a `--gpu both` pair, say.
+pub fn bind_to(index: i32) { ck(unsafe { (api().hipSetDevice)(index) }, "hipSetDevice"); }
+/// Runs `f` with that card bound to this thread, then binds the primary card again. What is created under it - a stream, an event, a
+/// module, a `hipMalloc` - belongs to that card.
+pub fn on<T>(index: i32, f: impl FnOnce() -> T) -> T { bind_to(index); let r = f(); bind_thread(); r }
 
 pub fn mem_info() -> (usize, usize) {
     let (mut f, mut t) = (0usize, 0usize);
@@ -454,6 +528,19 @@ impl Stream {
     pub fn copy_h2d(&self, dst: Ptr, src: *const u8, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 1, self.0) }, "copy to GPU"); }
     pub fn copy_d2h(&self, dst: *mut u8, src: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 2, self.0) }, "copy from GPU"); }
     pub fn copy_d2d(&self, dst: Ptr, src: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyAsync)(dst as H, src as H, n, 3, self.0) }, "copy on GPU"); }
+    /// Copies between the memory of two cards of a pair that can reach each other (PCIe peer access).
+    pub fn copy_peer(&self, dst: i32, dst_ptr: Ptr, src: i32, src_ptr: Ptr, n: usize) { ck(unsafe { (api().hipMemcpyPeerAsync)(dst_ptr as H, dst, src_ptr as H, src, n, self.0) }, "copy between cards"); }
+    /// Queues a write of `value` to a memory word both cards' streams see: the flag of the `--gpu both` crossing. Needs a runtime with memops.
+    pub fn write_value64(&self, addr: Ptr, value: u64) -> Result<(), String> {
+        let m = MEMOPS.get().and_then(|m| m.as_ref()).ok_or("this HIP runtime has no stream memops (hipStreamWriteValue64)")?;
+        try_ck(unsafe { (m.write64)(self.0, addr as *mut c_void, value, 0) }, "hipStreamWriteValue64")
+    }
+    /// Queues a wait on that stream until the word at `addr` is at least `value` (the flag of a crossing only ever rises).
+    pub fn wait_value64(&self, addr: Ptr, value: u64) -> Result<(), String> {
+        let m = MEMOPS.get().and_then(|m| m.as_ref()).ok_or("this HIP runtime has no stream memops (hipStreamWaitValue64)")?;
+        // flags 0 = at least; the last argument is the mask, all bits by default
+        try_ck(unsafe { (m.wait64)(self.0, addr as *mut c_void, value, 0, u64::MAX) }, "hipStreamWaitValue64")
+    }
     pub fn zero(&self, dst: Ptr, n: usize) { self.fill(dst, 0, n); }
     pub fn fill(&self, dst: Ptr, byte: u8, n: usize) { ck(unsafe { (api().hipMemsetAsync)(dst as H, byte as i32, n, self.0) }, "hipMemset"); }
 
@@ -487,6 +574,8 @@ impl Module {
         try_ck(unsafe { (api().hipModuleLoadData)(&mut m, code.as_ptr() as _) }, "hipModuleLoadData")?;
         Ok(Module(m))
     }
+    /// The same code loaded into the card with that number (the second card of a pair).
+    pub fn load_on(index: i32, code: &[u8]) -> Result<Module, String> { on(index, || Module::load(code)) }
     /// A kernel that not every build of a model's kernels has.
     pub fn find(&self, name: &str) -> Option<Kernel> {
         let (mut f, name) = (null_mut(), CString::new(name).unwrap());
@@ -522,5 +611,14 @@ mod tests {
         assert!(pick(None, vec![g(0, "gfx1036", 48, true)]).unwrap_err().contains("not supported")); // never the small one by accident
         assert!(pick(None, vec![g(0, "gfx1012", 8, false)]).unwrap_err().contains("not supported"));
         assert!(pick(None, vec![]).unwrap_err().contains("no AMD card"));
+    }
+    #[test] fn picks_a_pair_of_the_same_chip() {
+        let pick = |all| choose_pair(None, all, |c| c != "gfx1036").map(|(a, b)| (a.index, b.index));
+        assert_eq!(pick(vec![g(0, "gfx1200", 16, false), g(1, "gfx1200", 16, false)]), Ok((0, 1)));
+        // graphics inside a processor never pairs, and a different chip refuses
+        assert_eq!(pick(vec![g(0, "gfx1036", 48, true), g(1, "gfx1200", 16, false), g(2, "gfx1200", 16, false)]), Ok((1, 2)));
+        assert!(pick(vec![g(0, "gfx1200", 16, false), g(1, "gfx1100", 16, false)]).unwrap_err().contains("same chip"));
+        assert!(pick(vec![g(0, "gfx1200", 16, false)]).unwrap_err().contains("same chip"));
+        assert!(pick(vec![g(0, "gfx1200", 16, false), g(1, "gfx1036", 48, true)]).unwrap_err().contains("same chip"));
     }
 }

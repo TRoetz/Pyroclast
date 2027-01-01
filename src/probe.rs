@@ -53,7 +53,7 @@ fn tiny_kept() -> bool {
     kept
 }
 
-pub fn run(card: Option<usize>) -> Result<(), String> {
+pub fn run(card: Want) -> Result<(), String> {
     init(card)?;
     let m = Module::load(gpu().probe())?;
     let s = Stream::new();
