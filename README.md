@@ -64,6 +64,37 @@ Measured with [version 0.7.6](docs/bench-results/v0.7.6/README.md), one quick ru
 
 **On other PCs:** [speeds measured by users](docs/benchmarks/community.md), by model and graphics card, from the RX 6800M in a laptop to the RX 7900 XTX.
 
+## Two cards, two engines
+
+Two Radeon cards in the PC run two Pyroclast side by side, one on each card, each with its own port and its own chats. Give each its card
+(`--gpu`) and its port (`--port`), and budget the RAM by hand (`--ram` and `--park`) so the two fit together; `--learn off` keeps runs
+comparable. The word table then stays on the SSD, which is what two engines in the RAM leave, not a fault.
+
+Measured on a PC with two RX 9060 XT (16 GB each), 60 GB of RAM and Qwen4 35B-A3B UD-Q4_K_XL, each engine with `--ram 24 --park 2 --ctx 380928`:
+
+| | Card in a CPU-direct slot | Card behind a PCIe switch |
+| --- | --- | --- |
+| Writing, one chat, first read of a 5,300-token prompt | 89 tokens per second | 63 tokens per second |
+| Writing, two chats at once, prompts already read | 95–106 tokens per second | 83–88 tokens per second |
+| Reading a 5,300-token prompt | 2,400–2,700 tokens per second | 1,000–1,200 tokens per second |
+
+Both writing together: 178–194 tokens per second in all, against the 127 one card writes alone on the same PC, with a chat of 380,000 tokens
+ready on each. The card behind the switch reads slower because the path to its slot is narrow — a chain of Gen 4 and Gen 3 ×4 links in front of
+a Gen 5 card — not the card itself; in a CPU-direct slot the two read alike.
+
+<details>
+<summary><b>The two commands</b></summary>
+<br>
+
+```bash
+./target/release/pyroclast serve --model "$M" --ple "$PLE" --gpu 0 --port 8083 --ram 24 --park 2 --ctx 380928 --learn off
+./target/release/pyroclast serve --model "$M" --ple "$PLE" --gpu 1 --port 8084 --ram 24 --park 2 --ctx 380928 --learn off
+```
+
+Start the first and wait for its `ready` line, then start the second. `$M` is the model folder, `$PLE` the second file where the model keeps
+its word table.
+</details>
+
 ## Will it run on my PC?
 
 | | Graphics card | Processor | System |
@@ -126,7 +157,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
   It guesses ahead, but keeps only what the model would have written anyway.
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
 - **Private.** What you write stays on your PC, unless you let the chat search the internet. Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#page-and-api-on-one-address), with [a key](docs/USAGE.md#a-key-for-page-and-api) if you like.
-- **One model, one graphics card.** Answers come one after another, or [several at once](docs/USAGE.md#several-agents-at-once) with `--slots`.
+- **One model, one graphics card.** Answers come one after another, or [several at once](docs/USAGE.md#several-agents-at-once) with `--slots`; [two cards run two engines](#two-cards-two-engines) side by side.
 - **Not offered:** video, sound, embeddings, links to pictures, encryption.
 
 ## Documentation
